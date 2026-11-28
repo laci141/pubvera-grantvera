@@ -174,7 +174,7 @@ check("contents: write appears exactly once in the workflow",
 
 // No new action: the gh CLI does the release.
 const uses = lines.filter((l) => l.includes("uses:")).length;
-check("uses: count is 8 (found " + uses + ")", uses === 8);
+check("uses: count is 9 (found " + uses + ")", uses === 9);
 
 // Dockerfile: stages by FROM; one ARG APP_VERSION=dev in web-builder (before
 // its go build), one in the runtime stage (before the LABEL), none elsewhere.
