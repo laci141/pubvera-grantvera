@@ -1,12 +1,15 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"log"
+	"math"
 	"net/http"
 	"strconv"
+	"strings"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -87,8 +90,26 @@ type mcpNIHInput struct {
 type mcpNSFInput struct {
 	Query     string `json:"query" jsonschema:"keywords to search for, for example quantum computing"`
 	MinAmount int    `json:"min_amount,omitempty" jsonschema:"only awards of at least this many US dollars (inclusive)"`
-	Rows      int    `json:"rows,omitempty" jsonschema:"number of results, 1 to 100, default 15"`
+	MaxAmount int    `json:"max_amount,omitempty" jsonschema:"only awards of at most this many US dollars (inclusive)"`
+	Rows      int    `json:"rows,omitempty" jsonschema:"number of results per part, 1 to 100, default 15"`
+	Part      int    `json:"part,omitempty" jsonschema:"which part of the results to return, 1 to 3, default 1; use next_part from the previous result"`
 }
+
+// mcpNSFMaxParts is the most parts one NSF search is split into.
+const mcpNSFMaxParts = 3
+
+// mcpNSFDescription is what Claude reads about search_nsf_awards. The last
+// three sentences are the auto-fetch instruction; a test checks them word for
+// word.
+const mcpNSFDescription = "Search grants already AWARDED by NSF by keyword. " +
+	"Optional filters: min_amount and max_amount are inclusive, in US dollars. " +
+	"Each search examines only about 150 awards that NSF returns for the keyword, and the amount filters see only " +
+	"the best-ranked 100 of those that match, so a short or empty list does not prove that no such award exists. " +
+	"With an amount filter, awards whose amount is 0 or missing are excluded and counted in amount_unknown_excluded. " +
+	"Results come in parts of rows awards; the first field, summary, says which part this is and what comes next. " +
+	"If status is more, call this tool again yourself with part=next_part, without asking the user, until status is done or limit (at most 3 parts). " +
+	"Show each part separately as its own table and do not merge parts. " +
+	"Print that part's summary line unchanged directly above its table as the separator."
 
 // readOnlyTool marks a tool as reading only. OpenWorldHint stays true: the
 // tools reach external services (Grants.gov, NIH RePORTER, NSF Awards).
@@ -124,10 +145,7 @@ func newMCPServer() *mcp.Server {
 	mcp.AddTool(s, readOnlyTool("search_nih_awards", "Search awarded NIH grants",
 		"Search grants already AWARDED by NIH (NIH RePORTER) by keyword. Optional filters: minimum amount, fiscal year."),
 		mcpNIH)
-	mcp.AddTool(s, readOnlyTool("search_nsf_awards", "Search awarded NSF grants",
-		"Search grants already AWARDED by NSF by keyword. Optional filter: min_amount (inclusive, in US dollars). "+
-			"Each search examines only about 150 awards that NSF returns for the keyword, so a short or empty list does not prove that no such award exists."),
-		mcpNSF)
+	mcp.AddTool(s, readOnlyTool("search_nsf_awards", "Search awarded NSF grants", mcpNSFDescription), mcpNSF)
 	return s
 }
 
@@ -174,15 +192,22 @@ func mcpNIH(ctx context.Context, _ *mcp.CallToolRequest, in mcpNIHInput) (*mcp.C
 	return mcpRunCLI(ctx, args, nil)
 }
 
-// mcpNSF has one rule the other two tools do not need. The NSF CLI applies
+// mcpNSF has rules the other two tools do not need. The NSF CLI applies
 // --min-amount to the rows best-ranked matches it was asked for, not to every
 // match: "--min-amount applies only to the top 2 ranked NSF results of 22
 // matches" (measured 2026-12-01, live server). A request for 5 awards of at
 // least 500000 therefore came back with whichever of the 5 best matches reached
 // 500000, often one. So with min_amount the CLI is asked for the most rows it
 // takes (maxRows, measured to work up to 100 on 2026-12-01), the awards it
-// returns already pass the amount filter, and limitNSFAwards cuts them to the
-// rows the caller asked for. The /api endpoints are left as they are.
+// returns already pass the minimum, and pageNSFResult cuts them to the rows the
+// caller asked for. The /api endpoints are left as they are.
+//
+// The CLI (pinned commit, internal/cli/nsf.go) has no maximum-amount flag and
+// no offset flag, so max_amount and the parts are done here, inside the
+// maxRows best-ranked matches the CLI hands over. Asking for maxRows is also
+// what a later part needs: part 2 must know the awards of part 1 to start
+// after them. Without an amount filter, part 1 keeps the argv the /api builds,
+// so an old call returns exactly the awards it returned before.
 func mcpNSF(ctx context.Context, _ *mcp.CallToolRequest, in mcpNSFInput) (*mcp.CallToolResult, any, error) {
 	req := &nsfRequest{
 		Query:     in.Query,
@@ -193,17 +218,217 @@ func mcpNSF(ctx context.Context, _ *mcp.CallToolRequest, in mcpNSFInput) (*mcp.C
 	if err != nil {
 		return nil, nil, err
 	}
+	if in.MaxAmount < 0 {
+		return nil, nil, fmt.Errorf("max_amount must not be negative")
+	}
+	if in.MinAmount > 0 && in.MaxAmount > 0 && in.MaxAmount < in.MinAmount {
+		return nil, nil, fmt.Errorf("max_amount (%d) is below min_amount (%d); max_amount must be at least min_amount", in.MaxAmount, in.MinAmount)
+	}
+	if in.Part < 0 || in.Part > mcpNSFMaxParts {
+		return nil, nil, fmt.Errorf("part must be between 1 and %d", mcpNSFMaxParts)
+	}
 	// nsfArgs has normalised req: Rows is now the number the caller wants.
-	want := req.Rows
-	if req.MinAmount <= 0 || want >= maxRows {
-		return mcpRunCLI(ctx, args, nil)
+	opt := nsfPageOptions{MinAmount: in.MinAmount, MaxAmount: in.MaxAmount, Size: req.Rows, Part: max(in.Part, 1), Reach: maxRows}
+	if opt.MinAmount > 0 || opt.MaxAmount > 0 || opt.Part > 1 {
+		req.Rows = maxRows
+		if args, err = nsfArgs(req); err != nil {
+			return nil, nil, err
+		}
 	}
-	req.Rows = maxRows
-	args, err = nsfArgs(req)
+	return mcpRunCLI(ctx, args, func(out []byte) ([]byte, error) { return pageNSFResult(out, opt) })
+}
+
+// nsfPageOptions says which part of an NSF result pageNSFResult returns.
+type nsfPageOptions struct {
+	MinAmount int // inclusive; 0 or less means no minimum
+	MaxAmount int // inclusive; 0 means no maximum
+	Size      int // awards per part: the rows the caller asked for
+	Part      int // 1 to mcpNSFMaxParts
+	Reach     int // the most ranked matches the CLI was or can be asked for (maxRows)
+}
+
+// nsfPageInfo is the paging state of one part, as the summary line shows it.
+type nsfPageInfo struct {
+	Part, PartsTotal, Total, ShownThrough int
+	Status                                string // "more", "done" or "limit"
+	NextPart                              *int   // nil on the last part
+	UnknownExcluded                       int
+}
+
+// summary is the one line Claude prints above the part's table. Chat markdown
+// has no text colour, so the status is a coloured emoji.
+func (p nsfPageInfo) summary() string {
+	head := fmt.Sprintf("Part %d/%d · %d of %d · ", p.Part, p.PartsTotal, p.ShownThrough, p.Total)
+	var line string
+	switch {
+	case p.Status == "more" && p.NextPart != nil:
+		line = "🟡 " + head + "▶ next part=" + strconv.Itoa(*p.NextPart)
+	case p.Status == "limit":
+		line = "🔴 " + head + "limit reached · results may be missing, narrow the search"
+	default:
+		line = "🟢 " + head + "done"
+	}
+	if p.UnknownExcluded > 0 {
+		line += fmt.Sprintf(" · ⚪ %d with unknown amount excluded", p.UnknownExcluded)
+	}
+	return line
+}
+
+// nsfAwardAmount reads an award's fundsObligatedAmt the way the CLI's
+// sources.ParseMoney does ("$1,500,000", "500000.00"). An amount that is 0,
+// empty, missing or not a number is unknown: NSF records 2638814, 2630533 and
+// 2540987 carry "0" while 50000 / 50000 / 243639 were obligated, so 0 must
+// never pass as a cheap award.
+func nsfAwardAmount(award json.RawMessage) (int64, bool) {
+	var a struct {
+		Amount json.RawMessage `json:"fundsObligatedAmt"`
+	}
+	if json.Unmarshal(award, &a) != nil || len(a.Amount) == 0 {
+		return 0, false
+	}
+	s := string(a.Amount)
+	if a.Amount[0] == '"' && json.Unmarshal(a.Amount, &s) != nil {
+		return 0, false
+	}
+	s = strings.NewReplacer("$", "", ",", "", " ", "").Replace(strings.TrimSpace(s))
+	f, err := strconv.ParseFloat(s, 64)
+	if err != nil || !(f > 0) || math.IsInf(f, 0) {
+		return 0, false
+	}
+	return int64(f), true
+}
+
+// pageNSFResult applies the amount filters to an NSF CLI result, keeps the
+// requested part of what passes, and adds the paging fields with the summary
+// line as the FIRST field of the JSON. The awards keep the CLI's rank order:
+// the CLI's output carries no score, so Grantvera cannot re-rank or break ties
+// itself, and the CLI's order is a stable sort of one fixed pool, the same for
+// every --rows value. Every other field is copied as it came. A result in a
+// shape it does not recognise comes back unchanged, byte for byte.
+//
+// total is the number of awards that passed the keyword and amount filters
+// among those the tool can get from the CLI (at most Reach). status is "limit"
+// on the last part when more than mcpNSFMaxParts parts would be needed, or when
+// relevance.matched shows the CLI found more matches than Reach, which the tool
+// never sees.
+func pageNSFResult(out []byte, o nsfPageOptions) ([]byte, error) {
+	var doc map[string]json.RawMessage
+	if err := json.Unmarshal(out, &doc); err != nil || doc == nil {
+		return out, nil
+	}
+	rawAwards, ok := doc["awards"]
+	if !ok {
+		return out, nil
+	}
+	var awards []json.RawMessage
+	if err := json.Unmarshal(rawAwards, &awards); err != nil {
+		return out, nil
+	}
+	matched := -1
+	var rel struct {
+		Matched *int `json:"matched"`
+	}
+	if r, ok := doc["relevance"]; ok && json.Unmarshal(r, &rel) == nil && rel.Matched != nil {
+		matched = *rel.Matched
+	}
+
+	filtered := o.MinAmount > 0 || o.MaxAmount > 0
+	kept, unknown := awards, 0
+	if filtered {
+		kept = make([]json.RawMessage, 0, len(awards))
+		for _, a := range awards {
+			amount, known := nsfAwardAmount(a)
+			switch {
+			case !known:
+				unknown++
+			case o.MinAmount > 0 && amount < int64(o.MinAmount):
+			case o.MaxAmount > 0 && amount > int64(o.MaxAmount):
+			default:
+				kept = append(kept, a)
+			}
+		}
+	}
+	total := len(kept)
+	// Without an amount filter, part 1 asked the CLI for only Size rows; the
+	// matches after them are reachable in later parts, up to Reach.
+	if !filtered && matched > total && o.Reach > total {
+		total = min(matched, o.Reach)
+	}
+
+	// Every part has the same size, small enough that the largest award times
+	// the size stays under the result cap, whichever part it is.
+	size := max(o.Size, 1)
+	longest := 0
+	for _, a := range kept {
+		longest = max(longest, len(a))
+	}
+	doc["awards"] = json.RawMessage("[]")
+	empty, err := json.Marshal(doc)
 	if err != nil {
-		return nil, nil, err
+		return out, nil
 	}
-	return mcpRunCLI(ctx, args, func(out []byte) []byte { return limitNSFAwards(out, want) })
+	if longest > 0 {
+		size = min(size, max((mcpMaxResultBytes-len(empty)-512)/(longest+1), 1))
+	}
+
+	needed := (total + size - 1) / size
+	info := nsfPageInfo{Part: o.Part, PartsTotal: min(max(needed, 1), mcpNSFMaxParts), Total: total, UnknownExcluded: unknown}
+	if o.Part > info.PartsTotal {
+		return nil, fmt.Errorf("part %d is beyond the last part of this search: parts_total is %d", o.Part, info.PartsTotal)
+	}
+	start := min((o.Part-1)*size, len(kept))
+	page := kept[start:min(start+size, len(kept))]
+	info.ShownThrough = start + len(page)
+	switch {
+	case o.Part < info.PartsTotal:
+		info.Status = "more"
+		next := o.Part + 1
+		info.NextPart = &next
+	case needed > mcpNSFMaxParts || matched > o.Reach:
+		info.Status = "limit"
+	default:
+		info.Status = "done"
+	}
+
+	if len(awards) == 0 {
+		doc["awards"] = rawAwards // as the CLI sent it, null or []
+	} else if doc["awards"], err = json.Marshal(page); err != nil {
+		return out, nil
+	}
+	if _, ok := doc["shown"]; ok {
+		doc["shown"] = json.RawMessage(strconv.Itoa(len(page)))
+	}
+	nextPart := json.RawMessage("null")
+	if info.NextPart != nil {
+		nextPart = json.RawMessage(strconv.Itoa(*info.NextPart))
+	}
+	status, _ := json.Marshal(info.Status)
+	doc["part"] = json.RawMessage(strconv.Itoa(info.Part))
+	doc["parts_total"] = json.RawMessage(strconv.Itoa(info.PartsTotal))
+	doc["total"] = json.RawMessage(strconv.Itoa(info.Total))
+	doc["shown_through"] = json.RawMessage(strconv.Itoa(info.ShownThrough))
+	doc["status"] = status
+	doc["next_part"] = nextPart
+	doc["amount_unknown_excluded"] = json.RawMessage(strconv.Itoa(info.UnknownExcluded))
+	delete(doc, "summary")
+
+	// encoding/json writes map keys sorted, so the summary is put in front by
+	// hand. SetEscapeHTML(false) keeps "&" in titles readable.
+	var body, summary bytes.Buffer
+	for _, x := range []struct {
+		buf *bytes.Buffer
+		v   any
+	}{{&body, doc}, {&summary, info.summary()}} {
+		enc := json.NewEncoder(x.buf)
+		enc.SetEscapeHTML(false)
+		if err := enc.Encode(x.v); err != nil {
+			return out, nil
+		}
+	}
+	res := []byte(`{"summary":`)
+	res = append(res, bytes.TrimSpace(summary.Bytes())...)
+	res = append(res, ',')
+	return append(res, bytes.TrimSpace(body.Bytes())[1:]...), nil
 }
 
 // limitNSFAwards keeps the first want entries of the "awards" list of an NSF
@@ -243,14 +468,15 @@ func limitNSFAwards(out []byte, want int) []byte {
 }
 
 // mcpRunCLI runs the CLI and wraps its JSON as one text result. A non-nil
-// post may reshape the CLI's JSON first (see limitNSFAwards); the size limit
-// below applies to what is actually returned.
+// post may reshape the CLI's JSON first (see pageNSFResult), or refuse it with
+// an error the caller reads; the size limit below applies to what is actually
+// returned.
 //
 // A returned error becomes a tool result with isError set, not a protocol
 // error (the SDK does this for typed handlers), so Claude sees the message and
 // can correct itself — for example retry with fewer rows. The messages are the
 // same ones the /api endpoints send: runCLI never puts CLI stderr in them.
-func mcpRunCLI(ctx context.Context, args []string, post func([]byte) []byte) (*mcp.CallToolResult, any, error) {
+func mcpRunCLI(ctx context.Context, args []string, post func([]byte) ([]byte, error)) (*mcp.CallToolResult, any, error) {
 	// MCP calls first take one of their own, fewer slots, and only then one of
 	// the shared CLI slots in runCLI. However many MCP calls arrive at once,
 	// the web page keeps at least defaultCLISlots - mcpCLISlots slots for itself.
@@ -266,7 +492,10 @@ func mcpRunCLI(ctx context.Context, args []string, post func([]byte) []byte) (*m
 		return nil, nil, err
 	}
 	if post != nil {
-		out = post(out)
+		if out, err = post(out); err != nil {
+			log.Printf("mcp: fail cmd=%s err=%v", cliCmdLabel(args), err)
+			return nil, nil, err
+		}
 	}
 	if len(out) > mcpMaxResultBytes {
 		log.Printf("mcp: fail cmd=%s err=result_limit bytes=%d limit=%d", cliCmdLabel(args), len(out), mcpMaxResultBytes)

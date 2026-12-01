@@ -51,7 +51,89 @@ func init() {
 	case "nsf-ranked":
 		nsfRankedHelper(os.Args[1:])
 		os.Exit(0)
+	case "nsf-fixture":
+		nsfFixtureHelper(os.Args[1:])
+		os.Exit(0)
 	}
+}
+
+// nsfFixtureEnv holds, as a JSON array of strings, the fundsObligatedAmt of
+// every award the nsf-fixture helper knows, best match first. The helper
+// behaves like the real CLI at the pinned commit (internal/cli/nsf.go):
+// relevance.matched counts every award, the list is cut to --rows FIRST, and
+// only then are awards below --min-amount dropped, with an amount that is not
+// a number ("", "n/a") read as 0, like sources.ParseMoney. Award i has the id
+// "N<i>", unpadded, so sorting by id would NOT keep the rank order (N10 < N2).
+const nsfFixtureEnv = "GRANTVERA_MCP_TEST_NSF_AMOUNTS"
+
+func nsfFixtureHelper(args []string) {
+	var amounts []string
+	_ = json.Unmarshal([]byte(os.Getenv(nsfFixtureEnv)), &amounts)
+	rows, minAmount := 0, 0
+	for i := 0; i+1 < len(args); i++ {
+		switch args[i] {
+		case "--rows":
+			rows, _ = strconv.Atoi(args[i+1])
+		case "--min-amount":
+			minAmount, _ = strconv.Atoi(args[i+1])
+		}
+	}
+	if rows > len(amounts) {
+		rows = len(amounts)
+	}
+	awards := []map[string]string{}
+	for i, amount := range amounts[:rows] {
+		if minAmount > 0 && fixtureMoney(amount) < int64(minAmount) {
+			continue
+		}
+		awards = append(awards, map[string]string{"id": fmt.Sprintf("N%d", i), "fundsObligatedAmt": amount})
+	}
+	_ = json.NewEncoder(os.Stdout).Encode(map[string]any{
+		"awards":     awards,
+		"incomplete": false,
+		"keyword":    args[1],
+		"relevance":  map[string]int{"examined": 150, "matched": len(amounts)},
+		"shown":      len(awards),
+	})
+}
+
+// fixtureMoney reads an amount the way the CLI's sources.ParseMoney does.
+func fixtureMoney(s string) int64 {
+	s = strings.NewReplacer("$", "", ",", "", " ", "").Replace(strings.TrimSpace(s))
+	f, err := strconv.ParseFloat(s, 64)
+	if err != nil {
+		return 0
+	}
+	return int64(f)
+}
+
+// useNSFFixture makes the child CLI the nsf-fixture helper with these amounts.
+func useNSFFixture(t *testing.T, amounts []string) {
+	t.Helper()
+	b, err := json.Marshal(amounts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	useMCPHelper(t, "nsf-fixture")
+	t.Setenv(nsfFixtureEnv, string(b))
+}
+
+// sameAmounts returns n copies of amount.
+func sameAmounts(n int, amount string) []string {
+	out := make([]string, n)
+	for i := range out {
+		out[i] = amount
+	}
+	return out
+}
+
+// fixtureIDs returns the ids N<from> .. N<to-1>.
+func fixtureIDs(from, to int) []string {
+	ids := []string{}
+	for i := from; i < to; i++ {
+		ids = append(ids, fmt.Sprintf("N%d", i))
+	}
+	return ids
 }
 
 // nsfRankedHelper prints what the real CLI prints for
@@ -475,6 +557,361 @@ func TestMCPNSFToolDescriptionStatesWhatWasMeasured(t *testing.T) {
 			continue
 		}
 		for _, want := range []string{"150", "inclusive"} {
+			if !strings.Contains(tool.Description, want) {
+				t.Errorf("search_nsf_awards description %q does not contain %q", tool.Description, want)
+			}
+		}
+		return
+	}
+	t.Fatal("search_nsf_awards is not listed")
+}
+
+// nsfPageDoc is an NSF result with the paging fields the MCP tool adds.
+type nsfPageDoc struct {
+	nsfDoc
+	Summary               string `json:"summary"`
+	Part                  int    `json:"part"`
+	PartsTotal            int    `json:"parts_total"`
+	Total                 int    `json:"total"`
+	ShownThrough          int    `json:"shown_through"`
+	Status                string `json:"status"`
+	NextPart              *int   `json:"next_part"`
+	AmountUnknownExcluded *int   `json:"amount_unknown_excluded"`
+	Incomplete            *bool  `json:"incomplete"`
+}
+
+// callNSF calls search_nsf_awards and decodes a successful result.
+func callNSF(t *testing.T, cs *mcp.ClientSession, args map[string]any) (nsfPageDoc, string) {
+	t.Helper()
+	text, isErr := callTool(t, cs, "search_nsf_awards", args)
+	if isErr {
+		t.Fatalf("%v: isError, text %q", args, text)
+	}
+	var doc nsfPageDoc
+	if err := json.Unmarshal([]byte(text), &doc); err != nil {
+		t.Fatalf("%v: result is not NSF JSON: %v (%q)", args, err, text)
+	}
+	return doc, text
+}
+
+func intPtr(n int) *int { return &n }
+
+func nextPartString(p *int) string {
+	if p == nil {
+		return "null"
+	}
+	return strconv.Itoa(*p)
+}
+
+// A. max_amount is inclusive, and it is checked before any process starts.
+func TestMCPNSFMaxAmountIsInclusive(t *testing.T) {
+	useNSFFixture(t, []string{"30000", "99999", "100000", "100001", "650000"})
+	cs := connectMCP(t)
+
+	cases := []struct {
+		name string
+		args map[string]any
+		want []string
+	}{
+		{"max 100000 keeps exactly 100000", map[string]any{"query": "quantum", "max_amount": 100000}, []string{"N0", "N1", "N2"}},
+		{"min and max together", map[string]any{"query": "quantum", "min_amount": 99999, "max_amount": 100000}, []string{"N1", "N2"}},
+		{"min equal to max", map[string]any{"query": "quantum", "min_amount": 100000, "max_amount": 100000}, []string{"N2"}},
+		{"no amount filter: every award, as today", map[string]any{"query": "quantum"}, []string{"N0", "N1", "N2", "N3", "N4"}},
+	}
+	for _, c := range cases {
+		doc, text := callNSF(t, cs, c.args)
+		if got := doc.ids(); !reflect.DeepEqual(got, c.want) {
+			t.Errorf("%s: award ids = %v, want %v (%s)", c.name, got, c.want, text)
+		}
+		if doc.Shown != len(c.want) || doc.Total != len(c.want) {
+			t.Errorf("%s: shown = %d, total = %d, want %d", c.name, doc.Shown, doc.Total, len(c.want))
+		}
+	}
+}
+
+func TestMCPNSFMaxAmountValidation(t *testing.T) {
+	t.Setenv("CLI_BIN", filepath.Join(t.TempDir(), "no-such-cli"))
+	cs := connectMCP(t)
+	cases := []struct {
+		args map[string]any
+		want string
+	}{
+		{map[string]any{"query": "quantum", "max_amount": -1}, "max_amount must not be negative"},
+		{map[string]any{"query": "quantum", "min_amount": 500000, "max_amount": 100000}, "max_amount (100000) is below min_amount (500000)"},
+		{map[string]any{"query": "quantum", "part": 4}, "part must be between 1 and 3"},
+		{map[string]any{"query": "quantum", "part": -1}, "part must be between 1 and 3"},
+	}
+	for _, c := range cases {
+		text, isErr := callTool(t, cs, "search_nsf_awards", c.args)
+		if !isErr || !strings.Contains(text, c.want) {
+			t.Errorf("%v: isError=%v text=%q, want an error containing %q", c.args, isErr, text, c.want)
+		}
+	}
+}
+
+// B. An award whose fundsObligatedAmt is 0, empty or not a number has an
+// UNKNOWN amount (NSF records 2638814, 2630533 and 2540987 show "0" while
+// fundsObligated shows 50000 / 50000 / 243639). With any amount filter it is
+// excluded and counted, never passed as cheap; without one nothing changes.
+func TestMCPNSFUnknownAmountsAreNeverCheap(t *testing.T) {
+	useNSFFixture(t, []string{"0", "", "n/a", "50000", "$75,000", "250000"})
+	cs := connectMCP(t)
+
+	cases := []struct {
+		name        string
+		args        map[string]any
+		want        []string
+		unknown     int
+		summaryTail string
+	}{
+		{"max_amount excludes and counts unknown amounts", map[string]any{"query": "quantum", "max_amount": 100000},
+			[]string{"N3", "N4"}, 3, " · done · ⚪ 3 with unknown amount excluded"},
+		{"no amount filter: every award, nothing counted", map[string]any{"query": "quantum"},
+			[]string{"N0", "N1", "N2", "N3", "N4", "N5"}, 0, " · done"},
+		{"min_amount: no unknown amount gets through", map[string]any{"query": "quantum", "min_amount": 1},
+			[]string{"N3", "N4", "N5"}, 0, " · done"},
+	}
+	for _, c := range cases {
+		doc, text := callNSF(t, cs, c.args)
+		if got := doc.ids(); !reflect.DeepEqual(got, c.want) {
+			t.Errorf("%s: award ids = %v, want %v", c.name, got, c.want)
+		}
+		if doc.AmountUnknownExcluded == nil || *doc.AmountUnknownExcluded != c.unknown {
+			t.Errorf("%s: amount_unknown_excluded = %v, want %d (%s)", c.name, doc.AmountUnknownExcluded, c.unknown, text)
+		}
+		if !strings.HasSuffix(doc.Summary, c.summaryTail) {
+			t.Errorf("%s: summary %q does not end with %q", c.name, doc.Summary, c.summaryTail)
+		}
+	}
+}
+
+// C. Parts: the same query and filters give the same order on every call,
+// part N holds awards (N-1)*rows .. N*rows-1, and the parts together are the
+// CLI's ranked list, without a gap or an overlap.
+func TestMCPNSFPartsFollowTheRankOrder(t *testing.T) {
+	alternating := []string{}
+	evenIDs := []string{}
+	for i := 0; i < 40; i++ {
+		alternating = append(alternating, []string{"5000", "900000"}[i%2])
+		if i%2 == 0 {
+			evenIDs = append(evenIDs, fmt.Sprintf("N%d", i))
+		}
+	}
+	cases := []struct {
+		name    string
+		amounts []string
+		args    map[string]any
+		want    []string // every award, in rank order, across all parts
+		pages   [][2]int // the [from, to) of each part within want
+	}{
+		{"no amount filter, rows 15", sameAmounts(40, "1000"), map[string]any{"query": "quantum", "rows": 15},
+			fixtureIDs(0, 40), [][2]int{{0, 15}, {15, 30}, {30, 40}}},
+		{"max_amount, rows 8", alternating, map[string]any{"query": "quantum", "rows": 8, "max_amount": 100000},
+			evenIDs, [][2]int{{0, 8}, {8, 16}, {16, 20}}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			useNSFFixture(t, c.amounts)
+			cs := connectMCP(t)
+			var all []string
+			for i, pg := range c.pages {
+				part := i + 1
+				args := map[string]any{"part": part}
+				for k, v := range c.args {
+					args[k] = v
+				}
+				doc, text := callNSF(t, cs, args)
+				if got := doc.ids(); !reflect.DeepEqual(got, c.want[pg[0]:pg[1]]) {
+					t.Errorf("part %d: award ids = %v, want %v", part, got, c.want[pg[0]:pg[1]])
+				}
+				all = append(all, doc.ids()...)
+				wantStatus, wantNext := "more", intPtr(part+1)
+				if part == len(c.pages) {
+					wantStatus, wantNext = "done", nil
+				}
+				if doc.Part != part || doc.PartsTotal != len(c.pages) || doc.Total != len(c.want) || doc.ShownThrough != pg[1] ||
+					doc.Status != wantStatus || nextPartString(doc.NextPart) != nextPartString(wantNext) || doc.Shown != pg[1]-pg[0] {
+					t.Errorf("part %d: part=%d parts_total=%d total=%d shown_through=%d status=%q next_part=%s shown=%d, want %d %d %d %d %q %s %d (%s)",
+						part, doc.Part, doc.PartsTotal, doc.Total, doc.ShownThrough, doc.Status, nextPartString(doc.NextPart), doc.Shown,
+						part, len(c.pages), len(c.want), pg[1], wantStatus, nextPartString(wantNext), pg[1]-pg[0], text)
+				}
+				if doc.Incomplete == nil || *doc.Incomplete {
+					t.Errorf("part %d: incomplete = %v, want the CLI's false kept", part, doc.Incomplete)
+				}
+				if _, again := callNSF(t, cs, args); again != text {
+					t.Errorf("part %d: two identical calls differ:\n%s\n%s", part, text, again)
+				}
+			}
+			if !reflect.DeepEqual(all, c.want) {
+				t.Errorf("parts together = %v, want %v", all, c.want)
+			}
+		})
+	}
+}
+
+func TestMCPNSFPartBeyondTheLastIsAnError(t *testing.T) {
+	useNSFFixture(t, sameAmounts(20, "1000"))
+	cs := connectMCP(t)
+	text, isErr := callTool(t, cs, "search_nsf_awards", map[string]any{"query": "quantum", "rows": 15, "part": 3})
+	if !isErr || !strings.Contains(text, "parts_total is 2") {
+		t.Errorf("part 3 of 2: isError=%v text=%q, want an error naming parts_total is 2", isErr, text)
+	}
+}
+
+// Without an amount filter, part 1 keeps the argv the /api builds (see
+// TestMCPNSFMinAmountAsksTheCLIForTheMostRows); a later part needs the awards
+// before it, so it asks the CLI for the most rows.
+func TestMCPNSFLaterPartAsksTheCLIForTheMostRows(t *testing.T) {
+	useMCPHelper(t, "echo-args")
+	cs := connectMCP(t)
+	want, _ := nsfArgs(&nsfRequest{Query: "quantum", Rows: maxRows})
+	text, isErr := callTool(t, cs, "search_nsf_awards", map[string]any{"query": "quantum", "rows": 5, "part": 2})
+	if isErr {
+		t.Fatalf("isError, text %q", text)
+	}
+	var got []string
+	if err := json.Unmarshal([]byte(text), &got); err != nil {
+		t.Fatalf("result is not the echoed argv: %v (%q)", err, text)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("argv = %q, want %q", got, want)
+	}
+}
+
+// "limit": more than 3 parts would be needed, or the CLI matched more awards
+// than the tool can ever receive from it (maxRows), so results may be missing.
+func TestMCPNSFLimitStatus(t *testing.T) {
+	cases := []struct {
+		name    string
+		amounts []string
+		args    map[string]any
+		summary string
+		parts   int
+		total   int
+	}{
+		{"more than 3 parts needed", sameAmounts(100, "1000"), map[string]any{"query": "quantum", "rows": 15, "part": 3},
+			"🔴 Part 3/3 · 45 of 100 · limit reached · results may be missing, narrow the search", 3, 100},
+		{"matched beyond what the CLI hands over", sameAmounts(125, "1000"), map[string]any{"query": "quantum", "rows": 100},
+			"🔴 Part 1/1 · 100 of 100 · limit reached · results may be missing, narrow the search", 1, 100},
+		{"matched beyond what the CLI hands over, with max_amount", sameAmounts(125, "1000"), map[string]any{"query": "quantum", "rows": 100, "max_amount": 5000},
+			"🔴 Part 1/1 · 100 of 100 · limit reached · results may be missing, narrow the search", 1, 100},
+		{"a small search is done in one part", sameAmounts(5, "1000"), map[string]any{"query": "quantum"},
+			"🟢 Part 1/1 · 5 of 5 · done", 1, 5},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			useNSFFixture(t, c.amounts)
+			cs := connectMCP(t)
+			doc, text := callNSF(t, cs, c.args)
+			if doc.Summary != c.summary {
+				t.Errorf("summary = %q, want %q", doc.Summary, c.summary)
+			}
+			wantStatus := "limit"
+			if strings.HasPrefix(c.summary, "🟢") {
+				wantStatus = "done"
+			}
+			if doc.Status != wantStatus || doc.NextPart != nil || doc.PartsTotal != c.parts || doc.Total != c.total {
+				t.Errorf("status=%q next_part=%s parts_total=%d total=%d, want %q null %d %d (%s)",
+					doc.Status, nextPartString(doc.NextPart), doc.PartsTotal, doc.Total, wantStatus, c.parts, c.total, text)
+			}
+		})
+	}
+}
+
+// nsfCLIOutput builds a CLI result with n awards whose titles are titleLen long.
+func nsfCLIOutput(n, titleLen int) []byte {
+	awards := []map[string]string{}
+	for i := 0; i < n; i++ {
+		awards = append(awards, map[string]string{"id": fmt.Sprintf("N%d", i), "fundsObligatedAmt": "1000", "title": strings.Repeat("t", titleLen)})
+	}
+	b, _ := json.Marshal(map[string]any{
+		"awards": awards, "incomplete": false, "keyword": "quantum",
+		"relevance": map[string]int{"examined": 150, "matched": n}, "shown": n,
+	})
+	return b
+}
+
+// D. The summary line, exactly, and first in the JSON. A total of 260 cannot
+// come out of the real CLI (the tool takes at most maxRows from it), so this
+// case runs pageNSFResult directly with a larger reach.
+func TestNSFSummaryLines(t *testing.T) {
+	out := nsfCLIOutput(260, 10)
+	want := []string{
+		"🟡 Part 1/3 · 100 of 260 · ▶ next part=2",
+		"🟡 Part 2/3 · 200 of 260 · ▶ next part=3",
+		"🟢 Part 3/3 · 260 of 260 · done",
+	}
+	for i, w := range want {
+		got, err := pageNSFResult(out, nsfPageOptions{Size: 100, Part: i + 1, Reach: 300})
+		if err != nil {
+			t.Fatalf("part %d: %v", i+1, err)
+		}
+		if !strings.HasPrefix(string(got), `{"summary":"`) {
+			t.Errorf("part %d: summary is not the first field: %.60s", i+1, got)
+		}
+		var doc nsfPageDoc
+		if err := json.Unmarshal(got, &doc); err != nil {
+			t.Fatalf("part %d: %v (%.80s)", i+1, err, got)
+		}
+		if doc.Summary != w {
+			t.Errorf("part %d: summary = %q, want %q", i+1, doc.Summary, w)
+		}
+	}
+
+	lines := []struct {
+		info nsfPageInfo
+		want string
+	}{
+		{nsfPageInfo{Part: 3, PartsTotal: 3, ShownThrough: 300, Total: 340, Status: "limit"},
+			"🔴 Part 3/3 · 300 of 340 · limit reached · results may be missing, narrow the search"},
+		{nsfPageInfo{Part: 1, PartsTotal: 2, ShownThrough: 15, Total: 20, Status: "more", NextPart: intPtr(2), UnknownExcluded: 3},
+			"🟡 Part 1/2 · 15 of 20 · ▶ next part=2 · ⚪ 3 with unknown amount excluded"},
+	}
+	for _, l := range lines {
+		if got := l.info.summary(); got != l.want {
+			t.Errorf("summary = %q, want %q", got, l.want)
+		}
+	}
+}
+
+// Parts are cut small enough that every part stays under the result cap, and
+// they still follow one another without a gap.
+func TestNSFPartsStayUnderTheResultCap(t *testing.T) {
+	out := nsfCLIOutput(100, 3000)
+	var all []string
+	for part := 1; part <= 3; part++ {
+		got, err := pageNSFResult(out, nsfPageOptions{Size: 100, Part: part, Reach: maxRows})
+		if err != nil {
+			break // this search has fewer than 3 parts
+		}
+		if len(got) > mcpMaxResultBytes {
+			t.Errorf("part %d is %d bytes, above %d", part, len(got), mcpMaxResultBytes)
+		}
+		var doc nsfPageDoc
+		if err := json.Unmarshal(got, &doc); err != nil {
+			t.Fatalf("part %d: %v (%.80s)", part, err, got)
+		}
+		all = append(all, doc.ids()...)
+	}
+	if len(all) < 2 || !reflect.DeepEqual(all, fixtureIDs(0, len(all))) {
+		t.Errorf("parts together = %v, want N0.. in order", all)
+	}
+}
+
+// E. The tool description tells the model to fetch every part by itself and
+// to show the parts separately.
+func TestMCPNSFToolDescriptionTellsTheModelToFetchEveryPart(t *testing.T) {
+	const instruction = "If status is more, call this tool again yourself with part=next_part, without asking the user, until status is done or limit (at most 3 parts). Show each part separately as its own table and do not merge parts. Print that part's summary line unchanged directly above its table as the separator."
+	cs := connectMCP(t)
+	res, err := cs.ListTools(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("tools/list: %v", err)
+	}
+	for _, tool := range res.Tools {
+		if tool.Name != "search_nsf_awards" {
+			continue
+		}
+		for _, want := range []string{instruction, "min_amount and max_amount are inclusive", "150", "does not prove"} {
 			if !strings.Contains(tool.Description, want) {
 				t.Errorf("search_nsf_awards description %q does not contain %q", tool.Description, want)
 			}
