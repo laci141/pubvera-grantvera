@@ -36,6 +36,10 @@ func main() {
 	mux.HandleFunc("/healthz", handleHealthz)
 	mux.HandleFunc("/version", handleVersion)
 	mux.HandleFunc("/csp-report", handleCSPReport)
+	// MCP endpoint for Claude (see mcp.go). Outside /api/ on purpose: Caddy
+	// guards /api/* with forward_auth, while /mcp is admitted only from
+	// Anthropic's egress range.
+	mux.Handle("/mcp", newMCPHandler())
 	mux.HandleFunc("/", handleRoot)
 
 	srv := &http.Server{
@@ -485,9 +489,9 @@ func decodeJSONRequest(w http.ResponseWriter, r *http.Request, dst any) bool {
 	return true
 }
 
-// validateQueryRows normalises the two fields every endpoint shares and reports
-// whether the handler may continue. Like decodeJSONRequest it writes its own
-// error response.
+// normalizeQueryRows normalises the two fields every endpoint shares and
+// returns the reason a request is invalid. The /api handlers send that reason
+// as a 400; the /mcp tools (mcp.go) return it as a tool error.
 //
 // The leading-dash rule is the one that is not obvious. The child CLI is
 // invoked as `<verb> <query> --rows N --json`, and its flag parser reads the
@@ -501,24 +505,89 @@ func decodeJSONRequest(w http.ResponseWriter, r *http.Request, dst any) bool {
 //
 // TrimSpace is the other half: Query != "" let a query of spaces through, and
 // the CLI then went out to the network for it.
-func validateQueryRows(w http.ResponseWriter, query *string, rows *int) bool {
+func normalizeQueryRows(query *string, rows *int) error {
 	*query = strings.TrimSpace(*query)
 	if *query == "" {
-		http.Error(w, "missing query", http.StatusBadRequest)
-		return false
+		return errors.New("missing query")
 	}
 	if strings.HasPrefix(*query, "-") {
-		http.Error(w, "query must not start with '-'", http.StatusBadRequest)
-		return false
+		return errors.New("query must not start with '-'")
 	}
 	if *rows > maxRows {
-		http.Error(w, fmt.Sprintf("rows must be at most %d", maxRows), http.StatusBadRequest)
-		return false
+		return fmt.Errorf("rows must be at most %d", maxRows)
 	}
 	if *rows <= 0 {
 		*rows = defaultRows
 	}
-	return true
+	return nil
+}
+
+// agencyCodes are the values of the agency select in index.html, in its order.
+// TestAgencyCodesMatchThePage reads the page and fails if the two lists differ.
+var agencyCodes = []string{"NSF", "HHS", "DOD", "DOE", "DOC", "NASA", "EPA", "USDA", "ED"}
+
+var allowedAgencies = func() map[string]bool {
+	m := make(map[string]bool, len(agencyCodes))
+	for _, c := range agencyCodes {
+		m[c] = true
+	}
+	return m
+}()
+
+// searchArgs, nihArgs and nsfArgs validate a request and build the child CLI
+// argv for it. The /api handlers and the /mcp tools both call them, so the
+// two entry points cannot disagree about what a valid request is or which
+// flags reach the CLI.
+func searchArgs(req *searchRequest) ([]string, error) {
+	if err := normalizeQueryRows(&req.Query, &req.Rows); err != nil {
+		return nil, err
+	}
+	// closing_before and agency go to the CLI as flag values. They are checked
+	// against the only values the page can send: a date from the date input and
+	// one code from the agency select (index.html). The /mcp tools take these
+	// fields from a model, not from a form, so they arrive free-form; anything
+	// else is refused here instead of being passed on to the CLI and upstream.
+	if req.ClosingBefore != "" {
+		if _, err := time.Parse("2006-01-02", req.ClosingBefore); err != nil {
+			return nil, errors.New("closing_before must be a date in the form YYYY-MM-DD")
+		}
+	}
+	if req.Agency != "" && !allowedAgencies[req.Agency] {
+		return nil, fmt.Errorf("agency must be one of %s", strings.Join(agencyCodes, ", "))
+	}
+	args := []string{"search", req.Query, "--rows", fmt.Sprintf("%d", req.Rows)}
+	if req.ClosingBefore != "" {
+		args = append(args, "--closing-before", req.ClosingBefore)
+	}
+	if req.Agency != "" {
+		args = append(args, "--agency", req.Agency)
+	}
+	return append(args, "--json"), nil
+}
+
+func nihArgs(req *nihRequest) ([]string, error) {
+	if err := normalizeQueryRows(&req.Query, &req.Rows); err != nil {
+		return nil, err
+	}
+	args := []string{"nih", req.Query, "--rows", fmt.Sprintf("%d", req.Rows)}
+	if req.MinAmount > 0 {
+		args = append(args, "--min-amount", fmt.Sprintf("%d", req.MinAmount))
+	}
+	if req.Year > 0 {
+		args = append(args, "--year", fmt.Sprintf("%d", req.Year))
+	}
+	return append(args, "--json"), nil
+}
+
+func nsfArgs(req *nsfRequest) ([]string, error) {
+	if err := normalizeQueryRows(&req.Query, &req.Rows); err != nil {
+		return nil, err
+	}
+	args := []string{"nsf", req.Query, "--rows", fmt.Sprintf("%d", req.Rows)}
+	if req.MinAmount > 0 {
+		args = append(args, "--min-amount", fmt.Sprintf("%d", req.MinAmount))
+	}
+	return append(args, "--json"), nil
 }
 
 // POST /api/search
@@ -538,18 +607,11 @@ func handleSearch(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSONRequest(w, r, &req) {
 		return
 	}
-	if !validateQueryRows(w, &req.Query, &req.Rows) {
+	args, err := searchArgs(&req)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-
-	args := []string{"search", req.Query, "--rows", fmt.Sprintf("%d", req.Rows)}
-	if req.ClosingBefore != "" {
-		args = append(args, "--closing-before", req.ClosingBefore)
-	}
-	if req.Agency != "" {
-		args = append(args, "--agency", req.Agency)
-	}
-	args = append(args, "--json")
 
 	out, err := runCLI(r.Context(), args...)
 	if err != nil {
@@ -577,18 +639,11 @@ func handleNIH(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSONRequest(w, r, &req) {
 		return
 	}
-	if !validateQueryRows(w, &req.Query, &req.Rows) {
+	args, err := nihArgs(&req)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-
-	args := []string{"nih", req.Query, "--rows", fmt.Sprintf("%d", req.Rows)}
-	if req.MinAmount > 0 {
-		args = append(args, "--min-amount", fmt.Sprintf("%d", req.MinAmount))
-	}
-	if req.Year > 0 {
-		args = append(args, "--year", fmt.Sprintf("%d", req.Year))
-	}
-	args = append(args, "--json")
 
 	out, err := runCLI(r.Context(), args...)
 	if err != nil {
@@ -615,15 +670,11 @@ func handleNSF(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSONRequest(w, r, &req) {
 		return
 	}
-	if !validateQueryRows(w, &req.Query, &req.Rows) {
+	args, err := nsfArgs(&req)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-
-	args := []string{"nsf", req.Query, "--rows", fmt.Sprintf("%d", req.Rows)}
-	if req.MinAmount > 0 {
-		args = append(args, "--min-amount", fmt.Sprintf("%d", req.MinAmount))
-	}
-	args = append(args, "--json")
 
 	out, err := runCLI(r.Context(), args...)
 	if err != nil {

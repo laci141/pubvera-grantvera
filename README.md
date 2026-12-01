@@ -7,7 +7,8 @@ CLI itself from one pinned printing-press-library commit; no binary is kept in
 this repository.
 
 Part of the eight-app Pubvera suite. Runs behind Caddy in production, which
-protects `/api/*` with `forward_auth`.
+protects `/api/*` with `forward_auth`. The same three searches are also offered
+to Claude as MCP tools at `/mcp`; see [MCP endpoint](#mcp-endpoint-claude).
 
 ## Requirements
 
@@ -39,6 +40,7 @@ the page runs in unauthenticated mode. This is deliberate, not a failure state.
 | `/api/search` | POST | `query`, `closing_before`, `agency`, `rows` |
 | `/api/nih` | POST | `query`, `min_amount`, `year`, `rows` |
 | `/api/nsf` | POST | `query`, `min_amount`, `rows` |
+| `/mcp` | POST | MCP JSON-RPC (Streamable HTTP, stateless); see [MCP endpoint](#mcp-endpoint-claude) |
 | `/healthz` | GET | — returns `ok` |
 | `/config.json` | GET | — Supabase bootstrap |
 | `/` | GET | — serves `index.html` |
@@ -57,6 +59,9 @@ serving it from a protected path would make the requirement circular.
 - `query` is trimmed, must not be empty, and must not start with `-`. The CLI
   reads the query as a positional argument, so a leading dash would be parsed
   as a flag.
+- `closing_before` (search) must be a real date in the form `YYYY-MM-DD`, and
+  `agency` must be one of the codes in the page's agency select: `NSF`, `HHS`,
+  `DOD`, `DOE`, `DOC`, `NASA`, `EPA`, `USDA`, `ED`. Anything else is a `400`.
 - Unknown JSON fields are rejected, so a typo like `row` instead of `rows` is
   reported rather than silently defaulted.
 - Trailing data after the JSON object is rejected.
@@ -78,6 +83,72 @@ server is full and the same request will work shortly.
 - The server write timeout is derived from that budget (CLI timeout + 30 s), so
   a slow but legitimate search is not cut off mid-response.
 - Read header 10 s, read body 30 s, idle 120 s.
+
+## MCP endpoint (Claude)
+
+`/mcp` offers the three searches as MCP tools, so Claude (web, desktop and the
+mobile apps) can call them as a custom connector. The code is in `mcp.go`; the
+protocol is handled by the official Go SDK, `github.com/modelcontextprotocol/go-sdk`.
+
+| Tool | Same as | Reads |
+| --- | --- | --- |
+| `search_open_grants` | `/api/search` | open Grants.gov opportunities |
+| `search_nih_awards` | `/api/nih` | awarded NIH grants |
+| `search_nsf_awards` | `/api/nsf` | awarded NSF grants |
+
+All three are read-only (`readOnlyHint: true`). They build their CLI arguments
+with the same functions as the `/api` handlers (`searchArgs`, `nihArgs`,
+`nsfArgs`), so the request limits above apply unchanged, and an invalid request
+comes back as a tool error (`isError: true`) with the same message.
+
+Transport: Streamable HTTP, **stateless** (no `Mcp-Session-Id`; `GET` and
+`DELETE` answer `405`) with plain JSON responses. One POST is one complete call,
+so a restart or deploy loses nothing.
+
+### Access control
+
+`/mcp` has no sign-in. Claude connects from Anthropic's servers, not from the
+user's device, so the page's Supabase session cannot reach it.
+
+- **Caddy admits `/mcp` only from Anthropic's published egress range,
+  `160.79.104.0/21`.** Caddy sits behind Cloudflare, so the check must use the
+  client IP Cloudflare reports, and Caddy must trust that header only from
+  Cloudflare's own ranges (`trusted_proxies`). Otherwise anyone who reaches the
+  origin directly could forge it.
+- The Cloudflare rate-limit rule covers `/mcp` as well as `/api`.
+- Remaining exposure, accepted on purpose: anyone using Claude who knows the URL
+  can call the tools. They only read public, keyless data.
+
+Limits on top of the `/api` ones:
+
+- MCP calls take one of **2** MCP slots (`mcpCLISlots`) before one of the shared
+  CLI slots, so the web page always keeps at least two slots for itself. A call
+  that finds both MCP slots busy for 3 s fails as busy.
+- One tool result is at most **140,000 bytes** (`mcpMaxResultBytes`); claude.ai
+  accepts about 150,000 characters. A larger result fails with a message telling
+  Claude to ask for fewer rows; the largest measured CLI output is 42,551 bytes.
+- Request body 64 KiB (`413` above it).
+- A POST a browser marks as cross-site is refused with `403`.
+
+Logged like any CLI run (`cli: ok ...`), plus `mcp: busy`, `mcp: <error>` and
+`mcp: fail ... err=result_limit` lines. Query text is never logged.
+
+### Connect Claude
+
+claude.ai → **Customize → Connectors → Add custom connector**, URL
+`https://grantvera.pubvera.com/mcp`, no sign-in.
+
+### Check the live endpoint
+
+Caddy refuses every address outside Anthropic's range, so check the container
+itself, on the server. The server is stateless, so `tools/list` needs no
+`initialize` first:
+
+```
+curl -s -X POST http://127.0.0.1:8095/mcp -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
+```
+
+From any other address the public URL must answer `403` (refused by Caddy).
 
 ## Concurrency
 

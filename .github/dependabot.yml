@@ -8,3 +8,13 @@ updates:
     open-pull-requests-limit: 5
     commit-message:
       prefix: "ci"
+  # Go modules: the MCP SDK (mcp.go) and its dependencies. Security fixes in
+  # them arrive as PRs here; govulncheck in CI reports the ones the code reaches.
+  - package-ecosystem: "gomod"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "deps"
