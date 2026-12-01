@@ -130,6 +130,21 @@ Limits on top of the `/api` ones:
 - Request body 64 KiB (`413` above it).
 - A POST a browser marks as cross-site is refused with `403`.
 
+NSF `min_amount` (measured on the live server, 2026-12-01):
+
+- The NSF CLI applies `--min-amount` to the `rows` best-ranked matches only
+  (`--min-amount applies only to the top 2 ranked NSF results of 22 matches`),
+  so "5 awards of at least 500000" used to return one. The `/api/nsf` endpoint
+  still behaves this way. The **MCP tool** asks the CLI for `maxRows` (100)
+  whenever `min_amount` is set and cuts the filtered list to the rows asked for
+  (`limitNSFAwards`), so it returns up to `rows` awards that all qualify.
+- `min_amount` is inclusive: an award of exactly 500000 passes `min_amount=500000`.
+- One NSF search examines about 150 awards (`relevance.examined` in the
+  result: 6 pages of 25). A short or empty list does not prove that no such
+  award exists; the tool descriptions say so.
+- The CLI's own help says `--rows` has a maximum of 25. That is not enforced:
+  `--rows 100` returned 100 awards.
+
 Logged like any CLI run (`cli: ok ...`), plus `mcp: busy`, `mcp: <error>` and
 `mcp: fail ... err=result_limit` lines. Query text is never logged.
 

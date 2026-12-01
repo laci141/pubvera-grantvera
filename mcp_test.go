@@ -3,11 +3,13 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -26,7 +28,17 @@ import (
 //   - echo-args: print the argv the server passed, as a JSON array, so a test
 //     can compare it with what the /api path would have built.
 //   - big-json: print one valid JSON string longer than mcpMaxResultBytes.
+//   - nsf-ranked: behave like the real NSF search: take the --rows best-ranked
+//     awards FIRST and only then drop those below --min-amount. The real CLI
+//     does this (measured 2026-12-01 on the live server: "--min-amount applies
+//     only to the top 2 ranked NSF results of 22 matches"), and it is why
+//     "5 awards above 500000" came back as one award.
 const mcpHelperEnv = "GRANTVERA_MCP_TEST_HELPER"
+
+// nsfRankedAmounts are the award amounts of the nsf-ranked helper, best match
+// first. Only every second one is at least 500000, so a short row limit that is
+// applied before the amount filter keeps very few of them.
+var nsfRankedAmounts = []int{10000, 900000, 20000, 800000, 30000, 700000, 40000, 600000, 50000, 650000, 60000, 550000}
 
 func init() {
 	switch os.Getenv(mcpHelperEnv) {
@@ -36,7 +48,41 @@ func init() {
 	case "big-json":
 		os.Stdout.Write([]byte(`"` + strings.Repeat("x", mcpMaxResultBytes+10) + `"`))
 		os.Exit(0)
+	case "nsf-ranked":
+		nsfRankedHelper(os.Args[1:])
+		os.Exit(0)
 	}
+}
+
+// nsfRankedHelper prints what the real CLI prints for
+// `nsf <query> --rows N [--min-amount M] --json`: the awards, then the
+// bookkeeping fields (keyword, relevance counters, shown).
+func nsfRankedHelper(args []string) {
+	rows, minAmount := 0, 0
+	for i := 0; i+1 < len(args); i++ {
+		switch args[i] {
+		case "--rows":
+			rows, _ = strconv.Atoi(args[i+1])
+		case "--min-amount":
+			minAmount, _ = strconv.Atoi(args[i+1])
+		}
+	}
+	if rows > len(nsfRankedAmounts) {
+		rows = len(nsfRankedAmounts)
+	}
+	awards := []map[string]string{}
+	for i, amount := range nsfRankedAmounts[:rows] {
+		if amount >= minAmount {
+			awards = append(awards, map[string]string{"id": fmt.Sprintf("A%d", i), "fundsObligatedAmt": strconv.Itoa(amount)})
+		}
+	}
+	_ = json.NewEncoder(os.Stdout).Encode(map[string]any{
+		"awards":     awards,
+		"incomplete": false,
+		"keyword":    args[1],
+		"relevance":  map[string]int{"examined": 150, "matched": len(nsfRankedAmounts)},
+		"shown":      len(awards),
+	})
 }
 
 func useMCPHelper(t *testing.T, mode string) {
@@ -316,4 +362,124 @@ func TestAgencyCodesMatchThePage(t *testing.T) {
 	if !reflect.DeepEqual(got, agencyCodes) {
 		t.Errorf("page agencies %q, agencyCodes %q", got, agencyCodes)
 	}
+}
+
+// nsfDoc is the part of an NSF result the tests below look at.
+type nsfDoc struct {
+	Awards []struct {
+		ID string `json:"id"`
+	} `json:"awards"`
+	Keyword   string `json:"keyword"`
+	Shown     int    `json:"shown"`
+	Relevance struct {
+		Examined int `json:"examined"`
+		Matched  int `json:"matched"`
+	} `json:"relevance"`
+}
+
+func (d nsfDoc) ids() []string {
+	ids := []string{}
+	for _, a := range d.Awards {
+		ids = append(ids, a.ID)
+	}
+	return ids
+}
+
+// min_amount must filter BEFORE rows limits. The real CLI limits first, so a
+// request for "3 awards of at least 500000" used to return the one that
+// happened to sit among the 3 best matches. The tool now asks the CLI for the
+// most rows it allows and cuts the filtered list to the rows asked for.
+func TestMCPNSFMinAmountIsAppliedBeforeTheRowLimit(t *testing.T) {
+	useMCPHelper(t, "nsf-ranked")
+	cs := connectMCP(t)
+
+	cases := []struct {
+		name string
+		args map[string]any
+		want []string
+	}{
+		{"rows 3 with min_amount: the first 3 that qualify",
+			map[string]any{"query": "quantum", "min_amount": 500000, "rows": 3}, []string{"A1", "A3", "A5"}},
+		{"default rows with min_amount: every one that qualifies, fewer than asked",
+			map[string]any{"query": "quantum", "min_amount": 500000}, []string{"A1", "A3", "A5", "A7", "A9", "A11"}},
+		{"rows 100 with min_amount: every one that qualifies",
+			map[string]any{"query": "quantum", "min_amount": 500000, "rows": 100}, []string{"A1", "A3", "A5", "A7", "A9", "A11"}},
+		{"no min_amount: the CLI's own top rows, untouched",
+			map[string]any{"query": "quantum", "rows": 3}, []string{"A0", "A1", "A2"}},
+	}
+	for _, c := range cases {
+		text, isErr := callTool(t, cs, "search_nsf_awards", c.args)
+		if isErr {
+			t.Fatalf("%s: isError, text %q", c.name, text)
+		}
+		var doc nsfDoc
+		if err := json.Unmarshal([]byte(text), &doc); err != nil {
+			t.Fatalf("%s: result is not NSF JSON: %v (%q)", c.name, err, text)
+		}
+		if got := doc.ids(); !reflect.DeepEqual(got, c.want) {
+			t.Errorf("%s: award ids = %v, want %v", c.name, got, c.want)
+		}
+		if doc.Shown != len(c.want) {
+			t.Errorf("%s: shown = %d, want %d", c.name, doc.Shown, len(c.want))
+		}
+		// The other fields of the CLI's answer must survive the cut: they are
+		// what tells Claude how many awards were examined and matched.
+		if doc.Keyword != "quantum" || doc.Relevance.Examined != 150 || doc.Relevance.Matched != len(nsfRankedAmounts) {
+			t.Errorf("%s: keyword/relevance changed: %+v", c.name, doc)
+		}
+	}
+}
+
+// What the CLI is asked for: only an NSF search with min_amount is widened.
+// Without min_amount, and for any other tool, the argv stays exactly what the
+// /api handlers build (TestMCPCallsBuildTheSameArgsAsTheAPI covers NIH).
+func TestMCPNSFMinAmountAsksTheCLIForTheMostRows(t *testing.T) {
+	useMCPHelper(t, "echo-args")
+	cs := connectMCP(t)
+
+	withMin, _ := nsfArgs(&nsfRequest{Query: "quantum", MinAmount: 500000, Rows: maxRows})
+	withoutMin, _ := nsfArgs(&nsfRequest{Query: "quantum", Rows: 5})
+	cases := []struct {
+		name string
+		args map[string]any
+		want []string
+	}{
+		{"min_amount widens rows to the maximum", map[string]any{"query": "quantum", "min_amount": 500000, "rows": 5}, withMin},
+		{"no min_amount keeps the rows asked for", map[string]any{"query": "quantum", "rows": 5}, withoutMin},
+	}
+	for _, c := range cases {
+		text, isErr := callTool(t, cs, "search_nsf_awards", c.args)
+		if isErr {
+			t.Fatalf("%s: isError, text %q", c.name, text)
+		}
+		var got []string
+		if err := json.Unmarshal([]byte(text), &got); err != nil {
+			t.Fatalf("%s: result is not the echoed argv: %v (%q)", c.name, err, text)
+		}
+		if !reflect.DeepEqual(got, c.want) {
+			t.Errorf("%s: argv = %q, want %q", c.name, got, c.want)
+		}
+	}
+}
+
+// The measured limits of the NSF search must be in what Claude reads, or it
+// reads an empty list as "no such award exists".
+func TestMCPNSFToolDescriptionStatesWhatWasMeasured(t *testing.T) {
+	cs := connectMCP(t)
+	res, err := cs.ListTools(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("tools/list: %v", err)
+	}
+	for _, tool := range res.Tools {
+		if tool.Name != "search_nsf_awards" {
+			continue
+		}
+		for _, want := range []string{"150", "inclusive"} {
+			if !strings.Contains(tool.Description, want) {
+				t.Errorf("search_nsf_awards description %q does not contain %q", tool.Description, want)
+			}
+		}
+		return
+	}
+	t.Fatal("search_nsf_awards is not listed")
 }
