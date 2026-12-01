@@ -11,6 +11,7 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -66,9 +67,51 @@ func init() {
 // "N<i>", unpadded, so sorting by id would NOT keep the rank order (N10 < N2).
 const nsfFixtureEnv = "GRANTVERA_MCP_TEST_NSF_AMOUNTS"
 
+// More knobs of the nsf-fixture helper, each read from the environment of the
+// child process, so a test can change them between two calls:
+//
+//   - nsfCountEnv: a file path; every run appends one byte, so its size is the
+//     number of CLI runs (see countNSFRuns).
+//   - nsfGrowEnv "1": run k puts k new awards ("G0" ..) in front of the list,
+//     the way NSF's pool changes between two calls. Needs nsfCountEnv.
+//   - nsfFailEnv "1": exit 3 without output, like a failing CLI.
+//   - nsfIncompleteEnv "1": top-level "incomplete": true (NSF paging failed).
+//   - nsfDelayEnv: milliseconds to wait before printing.
+const (
+	nsfCountEnv      = "GRANTVERA_MCP_TEST_NSF_COUNT"
+	nsfGrowEnv       = "GRANTVERA_MCP_TEST_NSF_GROW"
+	nsfFailEnv       = "GRANTVERA_MCP_TEST_NSF_FAIL"
+	nsfIncompleteEnv = "GRANTVERA_MCP_TEST_NSF_INCOMPLETE"
+	nsfDelayEnv      = "GRANTVERA_MCP_TEST_NSF_DELAY_MS"
+)
+
 func nsfFixtureHelper(args []string) {
 	var amounts []string
 	_ = json.Unmarshal([]byte(os.Getenv(nsfFixtureEnv)), &amounts)
+	runs := 0
+	if p := os.Getenv(nsfCountEnv); p != "" {
+		b, _ := os.ReadFile(p)
+		runs = len(b)
+		if f, err := os.OpenFile(p, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600); err == nil {
+			_, _ = f.Write([]byte("x"))
+			f.Close()
+		}
+	}
+	if os.Getenv(nsfFailEnv) == "1" {
+		os.Exit(3)
+	}
+	if ms, _ := strconv.Atoi(os.Getenv(nsfDelayEnv)); ms > 0 {
+		time.Sleep(time.Duration(ms) * time.Millisecond)
+	}
+	ids := fixtureIDs(0, len(amounts))
+	if os.Getenv(nsfGrowEnv) == "1" && len(amounts) > 0 {
+		grown := []string{}
+		for i := 0; i < runs; i++ {
+			grown = append(grown, fmt.Sprintf("G%d", i))
+		}
+		ids = append(grown, ids...)
+		amounts = append(sameAmounts(runs, amounts[0]), amounts...)
+	}
 	rows, minAmount := 0, 0
 	for i := 0; i+1 < len(args); i++ {
 		switch args[i] {
@@ -86,15 +129,36 @@ func nsfFixtureHelper(args []string) {
 		if minAmount > 0 && fixtureMoney(amount) < int64(minAmount) {
 			continue
 		}
-		awards = append(awards, map[string]string{"id": fmt.Sprintf("N%d", i), "fundsObligatedAmt": amount})
+		awards = append(awards, map[string]string{"id": ids[i], "fundsObligatedAmt": amount})
 	}
 	_ = json.NewEncoder(os.Stdout).Encode(map[string]any{
 		"awards":     awards,
-		"incomplete": false,
+		"incomplete": os.Getenv(nsfIncompleteEnv) == "1",
 		"keyword":    args[1],
 		"relevance":  map[string]int{"examined": 150, "matched": len(amounts)},
 		"shown":      len(awards),
 	})
+}
+
+// countNSFRuns makes the nsf-fixture helper count its runs and returns a
+// function that reads the count.
+func countNSFRuns(t *testing.T) func() int {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "runs")
+	t.Setenv(nsfCountEnv, path)
+	return func() int {
+		b, _ := os.ReadFile(path)
+		return len(b)
+	}
+}
+
+// resetNSFSnapshots empties the NSF snapshot cache, so one test never reads a
+// snapshot another test's fake CLI produced for the same argv.
+func resetNSFSnapshots() {
+	mcpNSFCache.Lock()
+	defer mcpNSFCache.Unlock()
+	clear(mcpNSFCache.entries)
+	clear(mcpNSFCache.inFlight)
 }
 
 // fixtureMoney reads an amount the way the CLI's sources.ParseMoney does.
@@ -171,6 +235,8 @@ func useMCPHelper(t *testing.T, mode string) {
 	t.Helper()
 	t.Setenv("CLI_BIN", os.Args[0])
 	t.Setenv(mcpHelperEnv, mode)
+	resetNSFSnapshots()
+	t.Cleanup(resetNSFSnapshots)
 }
 
 // connectMCP starts /mcp on a test server and connects the SDK client to it.
@@ -512,22 +578,23 @@ func TestMCPNSFMinAmountIsAppliedBeforeTheRowLimit(t *testing.T) {
 	}
 }
 
-// What the CLI is asked for: only an NSF search with min_amount is widened.
-// Without min_amount, and for any other tool, the argv stays exactly what the
-// /api handlers build (TestMCPCallsBuildTheSameArgsAsTheAPI covers NIH).
+// What the CLI is asked for: every NSF search asks for the most rows, with or
+// without min_amount, so every part reads one snapshot of the same CLI run.
+// The other tools keep exactly the argv the /api handlers build
+// (TestMCPCallsBuildTheSameArgsAsTheAPI covers them).
 func TestMCPNSFMinAmountAsksTheCLIForTheMostRows(t *testing.T) {
 	useMCPHelper(t, "echo-args")
 	cs := connectMCP(t)
 
 	withMin, _ := nsfArgs(&nsfRequest{Query: "quantum", MinAmount: 500000, Rows: maxRows})
-	withoutMin, _ := nsfArgs(&nsfRequest{Query: "quantum", Rows: 5})
+	withoutMin, _ := nsfArgs(&nsfRequest{Query: "quantum", Rows: maxRows})
 	cases := []struct {
 		name string
 		args map[string]any
 		want []string
 	}{
 		{"min_amount widens rows to the maximum", map[string]any{"query": "quantum", "min_amount": 500000, "rows": 5}, withMin},
-		{"no min_amount keeps the rows asked for", map[string]any{"query": "quantum", "rows": 5}, withoutMin},
+		{"no min_amount also widens rows to the maximum", map[string]any{"query": "quantum", "rows": 5}, withoutMin},
 	}
 	for _, c := range cases {
 		text, isErr := callTool(t, cs, "search_nsf_awards", c.args)
@@ -665,11 +732,11 @@ func TestMCPNSFUnknownAmountsAreNeverCheap(t *testing.T) {
 		summaryTail string
 	}{
 		{"max_amount excludes and counts unknown amounts", map[string]any{"query": "quantum", "max_amount": 100000},
-			[]string{"N3", "N4"}, 3, " · done · ⚪ 3 with unknown amount excluded"},
+			[]string{"N3", "N4"}, 3, " · done within the 150 awards examined · ⚪ 3 with unknown amount excluded"},
 		{"no amount filter: every award, nothing counted", map[string]any{"query": "quantum"},
-			[]string{"N0", "N1", "N2", "N3", "N4", "N5"}, 0, " · done"},
+			[]string{"N0", "N1", "N2", "N3", "N4", "N5"}, 0, " · done within the 150 awards examined"},
 		{"min_amount: no unknown amount gets through", map[string]any{"query": "quantum", "min_amount": 1},
-			[]string{"N3", "N4", "N5"}, 0, " · done"},
+			[]string{"N3", "N4", "N5"}, 0, " · done within the 150 awards examined"},
 	}
 	for _, c := range cases {
 		doc, text := callNSF(t, cs, c.args)
@@ -758,9 +825,8 @@ func TestMCPNSFPartBeyondTheLastIsAnError(t *testing.T) {
 	}
 }
 
-// Without an amount filter, part 1 keeps the argv the /api builds (see
-// TestMCPNSFMinAmountAsksTheCLIForTheMostRows); a later part needs the awards
-// before it, so it asks the CLI for the most rows.
+// A later part needs the awards before it, so it asks the CLI for the most
+// rows, like part 1 (see TestMCPNSFMinAmountAsksTheCLIForTheMostRows).
 func TestMCPNSFLaterPartAsksTheCLIForTheMostRows(t *testing.T) {
 	useMCPHelper(t, "echo-args")
 	cs := connectMCP(t)
@@ -796,7 +862,7 @@ func TestMCPNSFLimitStatus(t *testing.T) {
 		{"matched beyond what the CLI hands over, with max_amount", sameAmounts(125, "1000"), map[string]any{"query": "quantum", "rows": 100, "max_amount": 5000},
 			"🔴 Part 1/1 · 100 of 100 · limit reached · results may be missing, narrow the search", 1, 100},
 		{"a small search is done in one part", sameAmounts(5, "1000"), map[string]any{"query": "quantum"},
-			"🟢 Part 1/1 · 5 of 5 · done", 1, 5},
+			"🟢 Part 1/1 · 5 of 5 · done within the 150 awards examined", 1, 5},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -839,7 +905,7 @@ func TestNSFSummaryLines(t *testing.T) {
 	want := []string{
 		"🟡 Part 1/3 · 100 of 260 · ▶ next part=2",
 		"🟡 Part 2/3 · 200 of 260 · ▶ next part=3",
-		"🟢 Part 3/3 · 260 of 260 · done",
+		"🟢 Part 3/3 · 260 of 260 · done within the 150 awards examined",
 	}
 	for i, w := range want {
 		got, err := pageNSFResult(out, nsfPageOptions{Size: 100, Part: i + 1, Reach: 300})
@@ -917,6 +983,366 @@ func TestMCPNSFToolDescriptionTellsTheModelToFetchEveryPart(t *testing.T) {
 			}
 		}
 		return
+	}
+	t.Fatal("search_nsf_awards is not listed")
+}
+
+// ---- One snapshot per search (the NSF snapshot cache) ----
+
+// nsfArgsWithPart returns a copy of args with "part" set.
+func nsfArgsWithPart(args map[string]any, part int) map[string]any {
+	out := map[string]any{"part": part}
+	for k, v := range args {
+		out[k] = v
+	}
+	return out
+}
+
+// Parts of one search come from ONE CLI run. The fake CLI grows its list on
+// every run, the way NSF's pool changed between the parts of the live search
+// "quantum, max_amount 100000, rows 5" (totals 16, 15, 16; award 2627739 in
+// two parts). With one snapshot, every part has the same total and no award
+// appears twice or goes missing.
+func TestMCPNSFPartsShareOneSnapshot(t *testing.T) {
+	useNSFFixture(t, sameAmounts(12, "1000"))
+	runs := countNSFRuns(t)
+	t.Setenv(nsfGrowEnv, "1")
+	cs := connectMCP(t)
+
+	base := map[string]any{"query": "quantum", "max_amount": 100000, "rows": 5}
+	seen := map[string]int{}
+	var all []string
+	for part := 1; part <= 3; part++ {
+		doc, text := callNSF(t, cs, nsfArgsWithPart(base, part))
+		if doc.Total != 12 {
+			t.Errorf("part %d: total = %d, want 12 in every part (%s)", part, doc.Total, text)
+		}
+		for _, id := range doc.ids() {
+			if p, dup := seen[id]; dup {
+				t.Errorf("award %s is in part %d and part %d", id, p, part)
+			}
+			seen[id] = part
+		}
+		all = append(all, doc.ids()...)
+	}
+	if n := runs(); n != 1 {
+		t.Errorf("parts 1-3 ran the CLI %d times, want 1", n)
+	}
+	if !reflect.DeepEqual(all, fixtureIDs(0, 12)) {
+		t.Errorf("parts together = %v, want %v", all, fixtureIDs(0, 12))
+	}
+}
+
+// The key is the CLI argv: query and min_amount change it; max_amount, rows
+// and part are applied after the cache and reuse the snapshot.
+func TestMCPNSFSnapshotKey(t *testing.T) {
+	useNSFFixture(t, sameAmounts(12, "1000"))
+	runs := countNSFRuns(t)
+	cs := connectMCP(t)
+
+	steps := []struct {
+		name string
+		args map[string]any
+		runs int
+	}{
+		{"first call", map[string]any{"query": "quantum", "rows": 5}, 1},
+		{"other max_amount reuses", map[string]any{"query": "quantum", "rows": 5, "max_amount": 50000}, 1},
+		{"other rows reuses", map[string]any{"query": "quantum", "rows": 7}, 1},
+		{"other part reuses", map[string]any{"query": "quantum", "rows": 5, "part": 2}, 1},
+		{"other query runs again", map[string]any{"query": "photonics", "rows": 5}, 2},
+		{"other min_amount runs again", map[string]any{"query": "quantum", "rows": 5, "min_amount": 500}, 3},
+	}
+	for _, s := range steps {
+		callNSF(t, cs, s.args)
+		if n := runs(); n != s.runs {
+			t.Errorf("%s: CLI runs = %d, want %d", s.name, n, s.runs)
+		}
+	}
+}
+
+// fakeClock replaces mcpNow for one test.
+type fakeClock struct {
+	mu  sync.Mutex
+	now time.Time
+}
+
+func (c *fakeClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now
+}
+
+func (c *fakeClock) Add(d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.now = c.now.Add(d)
+}
+
+func useFakeClock(t *testing.T) *fakeClock {
+	t.Helper()
+	c := &fakeClock{now: time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)}
+	old := mcpNow
+	mcpNow = c.Now
+	t.Cleanup(func() { mcpNow = old })
+	return c
+}
+
+func TestMCPNSFSnapshotExpires(t *testing.T) {
+	clock := useFakeClock(t)
+	useNSFFixture(t, sameAmounts(12, "1000"))
+	runs := countNSFRuns(t)
+	cs := connectMCP(t)
+	args := map[string]any{"query": "quantum", "rows": 5}
+
+	callNSF(t, cs, args)
+	clock.Add(mcpNSFSnapshotTTL - time.Second)
+	callNSF(t, cs, args)
+	if n := runs(); n != 1 {
+		t.Errorf("1 second before the TTL: CLI runs = %d, want 1", n)
+	}
+	clock.Add(2 * time.Second) // TTL + 1 second after the first run
+	callNSF(t, cs, args)
+	if n := runs(); n != 2 {
+		t.Errorf("TTL + 1 second: CLI runs = %d, want 2", n)
+	}
+}
+
+// A failed run is never stored: the next identical call runs the CLI again,
+// and that successful run is stored.
+func TestMCPNSFErrorIsNotStored(t *testing.T) {
+	useNSFFixture(t, sameAmounts(12, "1000"))
+	runs := countNSFRuns(t)
+	cs := connectMCP(t)
+	args := map[string]any{"query": "quantum", "rows": 5}
+
+	t.Setenv(nsfFailEnv, "1")
+	if text, isErr := callTool(t, cs, "search_nsf_awards", args); !isErr {
+		t.Fatalf("failing CLI: isError is false, text %q", text)
+	}
+	t.Setenv(nsfFailEnv, "")
+	callNSF(t, cs, args)
+	callNSF(t, cs, args)
+	if n := runs(); n != 2 {
+		t.Errorf("error, then two identical calls: CLI runs = %d, want 2", n)
+	}
+}
+
+// A result with incomplete=true (NSF paging failed) is never stored: a retry
+// must fetch again.
+func TestMCPNSFIncompleteIsNotStored(t *testing.T) {
+	useNSFFixture(t, sameAmounts(12, "1000"))
+	runs := countNSFRuns(t)
+	cs := connectMCP(t)
+	args := map[string]any{"query": "quantum", "rows": 20}
+
+	t.Setenv(nsfIncompleteEnv, "1")
+	doc, text := callNSF(t, cs, args)
+	if doc.Status != "limit" || !strings.HasSuffix(doc.Summary, " · NSF paging failed, retry later") {
+		t.Errorf("incomplete: status=%q summary=%q, want limit and the paging suffix (%s)", doc.Status, doc.Summary, text)
+	}
+	callNSF(t, cs, args)
+	t.Setenv(nsfIncompleteEnv, "")
+	callNSF(t, cs, args)
+	callNSF(t, cs, args)
+	if n := runs(); n != 3 {
+		t.Errorf("two incomplete calls, then two complete ones: CLI runs = %d, want 3", n)
+	}
+}
+
+// Concurrent identical calls share one CLI run.
+func TestMCPNSFConcurrentCallsShareOneRun(t *testing.T) {
+	useNSFFixture(t, sameAmounts(12, "1000"))
+	runs := countNSFRuns(t)
+	t.Setenv(nsfDelayEnv, "400")
+
+	const n = 8
+	texts := make([]string, n)
+	errs := make([]error, n)
+	var wg sync.WaitGroup
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			res, _, err := mcpNSF(context.Background(), nil, mcpNSFInput{Query: "quantum", Rows: 5})
+			if err != nil {
+				errs[i] = err
+				return
+			}
+			texts[i] = res.Content[0].(*mcp.TextContent).Text
+		}(i)
+	}
+	wg.Wait()
+	for i := 0; i < n; i++ {
+		if errs[i] != nil {
+			t.Fatalf("call %d: %v", i, errs[i])
+		}
+		if texts[i] != texts[0] {
+			t.Errorf("call %d differs from call 0:\n%s\n%s", i, texts[i], texts[0])
+		}
+	}
+	if got := runs(); got != 1 {
+		t.Errorf("%d concurrent identical calls ran the CLI %d times, want 1", n, got)
+	}
+}
+
+// The 17th distinct search evicts the oldest snapshot, and only that one.
+func TestMCPNSFEvictsTheOldestSnapshot(t *testing.T) {
+	useNSFFixture(t, sameAmounts(3, "1000"))
+	runs := countNSFRuns(t)
+	cs := connectMCP(t)
+	query := func(i int) map[string]any { return map[string]any{"query": fmt.Sprintf("q%d", i)} }
+
+	for i := 0; i <= mcpNSFSnapshotMax; i++ {
+		callNSF(t, cs, query(i))
+	}
+	if n := runs(); n != mcpNSFSnapshotMax+1 {
+		t.Fatalf("%d distinct searches: CLI runs = %d", mcpNSFSnapshotMax+1, n)
+	}
+	callNSF(t, cs, query(mcpNSFSnapshotMax))
+	callNSF(t, cs, query(1))
+	if n := runs(); n != mcpNSFSnapshotMax+1 {
+		t.Errorf("the newest and the second oldest search: CLI runs = %d, want %d (still stored)", n, mcpNSFSnapshotMax+1)
+	}
+	callNSF(t, cs, query(0))
+	if n := runs(); n != mcpNSFSnapshotMax+2 {
+		t.Errorf("the oldest search: CLI runs = %d, want %d (evicted)", n, mcpNSFSnapshotMax+2)
+	}
+}
+
+// A cache hit runs no process, so it takes no slot: with every MCP slot held,
+// a stored search still answers.
+func TestMCPNSFCacheHitTakesNoSlot(t *testing.T) {
+	useNSFFixture(t, sameAmounts(12, "1000"))
+	cs := connectMCP(t)
+	args := map[string]any{"query": "quantum", "rows": 5}
+	callNSF(t, cs, args)
+
+	old := cliSlotWait
+	cliSlotWait = 50 * time.Millisecond
+	t.Cleanup(func() { cliSlotWait = old })
+	for i := 0; i < mcpCLISlots; i++ {
+		if err := mcpSem.acquire(context.Background()); err != nil {
+			t.Fatalf("hold MCP slot %d: %v", i, err)
+		}
+		t.Cleanup(mcpSem.release)
+	}
+	if text, isErr := callTool(t, cs, "search_nsf_awards", nsfArgsWithPart(args, 2)); isErr {
+		t.Errorf("stored search with every MCP slot held: isError, text %q", text)
+	}
+}
+
+// ---- Honest wording ----
+
+// nsfRawOutput builds a CLI result with these amounts, this relevance object
+// (nil means no relevance field) and this incomplete flag.
+func nsfRawOutput(amounts []string, relevance map[string]int, incomplete bool) []byte {
+	awards := []map[string]string{}
+	for i, a := range amounts {
+		awards = append(awards, map[string]string{"id": fmt.Sprintf("N%d", i), "fundsObligatedAmt": a})
+	}
+	doc := map[string]any{"awards": awards, "incomplete": incomplete, "keyword": "quantum", "shown": len(awards)}
+	if relevance != nil {
+		doc["relevance"] = relevance
+	}
+	b, _ := json.Marshal(doc)
+	return b
+}
+
+// pageDoc runs pageNSFResult and decodes the result.
+func pageDoc(t *testing.T, out []byte, o nsfPageOptions) nsfPageDoc {
+	t.Helper()
+	got, err := pageNSFResult(out, o)
+	if err != nil {
+		t.Fatalf("pageNSFResult: %v", err)
+	}
+	var doc nsfPageDoc
+	if err := json.Unmarshal(got, &doc); err != nil {
+		t.Fatalf("%v (%.80s)", err, got)
+	}
+	return doc
+}
+
+// "done" is done within the awards examined, never a complete search.
+func TestNSFDoneNamesTheAwardsExamined(t *testing.T) {
+	five := sameAmounts(5, "1000")
+	opt := nsfPageOptions{Size: 15, Part: 1, Reach: maxRows}
+	cases := []struct {
+		name      string
+		relevance map[string]int
+		want      string
+	}{
+		{"examined present", map[string]int{"examined": 150, "matched": 5},
+			"🟢 Part 1/1 · 5 of 5 · done within the 150 awards examined"},
+		{"examined absent", map[string]int{"matched": 5},
+			"🟢 Part 1/1 · 5 of 5 · done within the awards examined"},
+		{"examined 0", map[string]int{"examined": 0, "matched": 5},
+			"🟢 Part 1/1 · 5 of 5 · done within the awards examined"},
+		{"no relevance at all", nil,
+			"🟢 Part 1/1 · 5 of 5 · done within the awards examined"},
+	}
+	for _, c := range cases {
+		doc := pageDoc(t, nsfRawOutput(five, c.relevance, false), opt)
+		if doc.Summary != c.want || doc.Status != "done" {
+			t.Errorf("%s: status=%q summary=%q, want done %q", c.name, doc.Status, doc.Summary, c.want)
+		}
+	}
+}
+
+// incomplete=true: the last part is "limit" with the paging suffix, an earlier
+// part stays "more", and the incomplete field itself is kept.
+func TestNSFIncompleteOnlyChangesTheLastPart(t *testing.T) {
+	rel := map[string]int{"examined": 150, "matched": 30}
+	out := nsfRawOutput(sameAmounts(30, "1000"), rel, true)
+	cases := []struct {
+		part    int
+		status  string
+		summary string
+	}{
+		{1, "more", "🟡 Part 1/2 · 15 of 30 · ▶ next part=2"},
+		{2, "limit", "🔴 Part 2/2 · 30 of 30 · limit reached · results may be missing, narrow the search · NSF paging failed, retry later"},
+	}
+	for _, c := range cases {
+		doc := pageDoc(t, out, nsfPageOptions{Size: 15, Part: c.part, Reach: maxRows})
+		if doc.Status != c.status || doc.Summary != c.summary {
+			t.Errorf("part %d: status=%q summary=%q, want %q %q", c.part, doc.Status, doc.Summary, c.status, c.summary)
+		}
+		if doc.Incomplete == nil || !*doc.Incomplete {
+			t.Errorf("part %d: incomplete = %v, want the CLI's true kept", c.part, doc.Incomplete)
+		}
+	}
+
+	one := pageDoc(t, nsfRawOutput(sameAmounts(5, "1000"), map[string]int{"examined": 150, "matched": 5}, true),
+		nsfPageOptions{Size: 15, Part: 1, Reach: maxRows})
+	if want := "🔴 Part 1/1 · 5 of 5 · limit reached · results may be missing, narrow the search · NSF paging failed, retry later"; one.Status != "limit" || one.Summary != want {
+		t.Errorf("single part: status=%q summary=%q, want limit %q", one.Status, one.Summary, want)
+	}
+}
+
+// The paging suffix comes after "narrow the search" and before the
+// unknown-amount suffix.
+func TestNSFIncompleteSuffixOrder(t *testing.T) {
+	out := nsfRawOutput([]string{"0", "50000", "", "60000"}, map[string]int{"examined": 150, "matched": 4}, true)
+	doc := pageDoc(t, out, nsfPageOptions{MaxAmount: 100000, Size: 15, Part: 1, Reach: maxRows})
+	want := "🔴 Part 1/1 · 2 of 2 · limit reached · results may be missing, narrow the search · NSF paging failed, retry later · ⚪ 2 with unknown amount excluded"
+	if doc.Summary != want {
+		t.Errorf("summary = %q, want %q", doc.Summary, want)
+	}
+}
+
+func TestMCPNSFToolDescriptionSaysDoneIsNotExhaustive(t *testing.T) {
+	const sentence = "A done status means done within the examined awards, not that NSF has no more matching awards; do not tell the user that the search is complete or exhaustive."
+	cs := connectMCP(t)
+	res, err := cs.ListTools(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("tools/list: %v", err)
+	}
+	for _, tool := range res.Tools {
+		if tool.Name == "search_nsf_awards" {
+			if !strings.Contains(tool.Description, sentence) {
+				t.Errorf("search_nsf_awards description %q does not contain %q", tool.Description, sentence)
+			}
+			return
+		}
 	}
 	t.Fatal("search_nsf_awards is not listed")
 }

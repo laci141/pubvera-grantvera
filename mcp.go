@@ -10,6 +10,8 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -98,9 +100,9 @@ type mcpNSFInput struct {
 // mcpNSFMaxParts is the most parts one NSF search is split into.
 const mcpNSFMaxParts = 3
 
-// mcpNSFDescription is what Claude reads about search_nsf_awards. The last
-// three sentences are the auto-fetch instruction; a test checks them word for
-// word.
+// mcpNSFDescription is what Claude reads about search_nsf_awards. The three
+// sentences from "If status is more" are the auto-fetch instruction, and the
+// last sentence says what done means; tests check both word for word.
 const mcpNSFDescription = "Search grants already AWARDED by NSF by keyword. " +
 	"Optional filters: min_amount and max_amount are inclusive, in US dollars. " +
 	"Each search examines only about 150 awards that NSF returns for the keyword, and the amount filters see only " +
@@ -109,7 +111,9 @@ const mcpNSFDescription = "Search grants already AWARDED by NSF by keyword. " +
 	"Results come in parts of rows awards; the first field, summary, says which part this is and what comes next. " +
 	"If status is more, call this tool again yourself with part=next_part, without asking the user, until status is done or limit (at most 3 parts). " +
 	"Show each part separately as its own table and do not merge parts. " +
-	"Print that part's summary line unchanged directly above its table as the separator."
+	"Print that part's summary line unchanged directly above its table as the separator. " +
+	"A done status means done within the examined awards, not that NSF has no more matching awards; " +
+	"do not tell the user that the search is complete or exhaustive."
 
 // readOnlyTool marks a tool as reading only. OpenWorldHint stays true: the
 // tools reach external services (Grants.gov, NIH RePORTER, NSF Awards).
@@ -206,8 +210,13 @@ func mcpNIH(ctx context.Context, _ *mcp.CallToolRequest, in mcpNIHInput) (*mcp.C
 // no offset flag, so max_amount and the parts are done here, inside the
 // maxRows best-ranked matches the CLI hands over. Asking for maxRows is also
 // what a later part needs: part 2 must know the awards of part 1 to start
-// after them. Without an amount filter, part 1 keeps the argv the /api builds,
-// so an old call returns exactly the awards it returned before.
+// after them. So every call, with or without a filter and for every part, asks
+// the CLI for maxRows, and the parts of one search read one stored snapshot of
+// that run (mcpNSFSnapshot): NSF's pool changes between two runs, and parts
+// cut from different runs had different totals, a duplicate and gaps (measured
+// 2026-12-01). The CLI ranks with a stable sort of one fixed pool and only
+// then cuts it to --rows (sources/nsf.go, nsfRank), so the first rows of the
+// maxRows list are the awards a smaller --rows returned.
 func mcpNSF(ctx context.Context, _ *mcp.CallToolRequest, in mcpNSFInput) (*mcp.CallToolResult, any, error) {
 	req := &nsfRequest{
 		Query:     in.Query,
@@ -229,13 +238,116 @@ func mcpNSF(ctx context.Context, _ *mcp.CallToolRequest, in mcpNSFInput) (*mcp.C
 	}
 	// nsfArgs has normalised req: Rows is now the number the caller wants.
 	opt := nsfPageOptions{MinAmount: in.MinAmount, MaxAmount: in.MaxAmount, Size: req.Rows, Part: max(in.Part, 1), Reach: maxRows}
-	if opt.MinAmount > 0 || opt.MaxAmount > 0 || opt.Part > 1 {
-		req.Rows = maxRows
-		if args, err = nsfArgs(req); err != nil {
-			return nil, nil, err
+	req.Rows = maxRows
+	if args, err = nsfArgs(req); err != nil {
+		return nil, nil, err
+	}
+	out, err := mcpNSFSnapshot(ctx, strings.Join(args, "\x00"), args)
+	if err != nil {
+		return nil, nil, err
+	}
+	// pageNSFResult works on a copy, so the stored snapshot is never changed.
+	return mcpResult(args, out, func(out []byte) ([]byte, error) { return pageNSFResult(bytes.Clone(out), opt) })
+}
+
+// The NSF snapshot cache. One search's parts are separate tool calls, and each
+// CLI run costs 6 NSF API requests and sees a pool that may have changed since
+// the last run. So the raw output of one successful run is kept, keyed by the
+// exact CLI argv (query, min_amount, --rows maxRows); max_amount, rows and part
+// are applied to it afterwards and are not in the key.
+//
+// mcpNSFSnapshotTTL is how long a snapshot is reused: long enough for Claude to
+// fetch every part of one search, short enough that a new search sees new
+// awards. A judgement, not a measurement. At most mcpNSFSnapshotMax snapshots
+// are kept, the oldest evicted first. A live raw output for 100 awards was
+// 28-36 KB, so the cache holds about 0.6 MB in practice; the hard bound is
+// mcpNSFSnapshotMax times maxCLIStdout (1 MiB), 16 MiB.
+const (
+	mcpNSFSnapshotTTL = 10 * time.Minute
+	mcpNSFSnapshotMax = 16
+)
+
+// mcpNow is the cache's clock, a variable so tests can move time.
+var mcpNow = time.Now
+
+type nsfSnapshot struct {
+	out    []byte
+	stored time.Time
+	seq    uint64 // store order: the smallest is the oldest
+}
+
+// nsfRun is one CLI run in progress; done is closed when out and err are set.
+type nsfRun struct {
+	done chan struct{}
+	out  []byte
+	err  error
+}
+
+var mcpNSFCache = struct {
+	sync.Mutex
+	entries  map[string]nsfSnapshot
+	inFlight map[string]*nsfRun
+	seq      uint64
+}{entries: map[string]nsfSnapshot{}, inFlight: map[string]*nsfRun{}}
+
+// mcpNSFSnapshot returns the raw CLI output for args, from the cache when a
+// fresh snapshot is stored. Otherwise one caller (the leader) runs the CLI
+// under the usual MCP and CLI slots, and concurrent callers with the same key
+// wait for that run instead of starting their own. A cache hit takes no slot.
+// Only a successful run whose top-level "incomplete" is not true is stored, so
+// a retry after a failure or a partial NSF pool fetches again. The returned
+// bytes are shared: callers must not change them.
+func mcpNSFSnapshot(ctx context.Context, key string, args []string) ([]byte, error) {
+	c := &mcpNSFCache
+	c.Lock()
+	if s, ok := c.entries[key]; ok {
+		if mcpNow().Sub(s.stored) < mcpNSFSnapshotTTL {
+			c.Unlock()
+			return s.out, nil
+		}
+		delete(c.entries, key)
+	}
+	if run, ok := c.inFlight[key]; ok {
+		c.Unlock()
+		select {
+		case <-run.done:
+			return run.out, run.err
+		case <-ctx.Done():
+			return nil, ctx.Err()
 		}
 	}
-	return mcpRunCLI(ctx, args, func(out []byte) ([]byte, error) { return pageNSFResult(out, opt) })
+	run := &nsfRun{done: make(chan struct{})}
+	c.inFlight[key] = run
+	c.Unlock()
+
+	run.out, run.err = mcpExec(ctx, args)
+
+	c.Lock()
+	delete(c.inFlight, key)
+	if run.err == nil && !nsfIncomplete(run.out) {
+		if len(c.entries) >= mcpNSFSnapshotMax {
+			oldest, found := "", false
+			for k, s := range c.entries {
+				if !found || s.seq < c.entries[oldest].seq {
+					oldest, found = k, true
+				}
+			}
+			delete(c.entries, oldest)
+		}
+		c.seq++
+		c.entries[key] = nsfSnapshot{out: run.out, stored: mcpNow(), seq: c.seq}
+	}
+	c.Unlock()
+	close(run.done)
+	return run.out, run.err
+}
+
+// nsfIncomplete reports whether a CLI result says that NSF paging failed.
+func nsfIncomplete(out []byte) bool {
+	var doc struct {
+		Incomplete bool `json:"incomplete"`
+	}
+	return json.Unmarshal(out, &doc) == nil && doc.Incomplete
 }
 
 // nsfPageOptions says which part of an NSF result pageNSFResult returns.
@@ -253,10 +365,14 @@ type nsfPageInfo struct {
 	Status                                string // "more", "done" or "limit"
 	NextPart                              *int   // nil on the last part
 	UnknownExcluded                       int
+	Examined                              int  // relevance.examined; 0 when unknown
+	Incomplete                            bool // the CLI's incomplete: NSF paging failed
 }
 
 // summary is the one line Claude prints above the part's table. Chat markdown
-// has no text colour, so the status is a coloured emoji.
+// has no text colour, so the status is a coloured emoji. "done" says within
+// how many examined awards: a separate chat read a bare "done" as a complete
+// search, and it is not one (the CLI examines about 150 of NSF's matches).
 func (p nsfPageInfo) summary() string {
 	head := fmt.Sprintf("Part %d/%d · %d of %d · ", p.Part, p.PartsTotal, p.ShownThrough, p.Total)
 	var line string
@@ -265,8 +381,13 @@ func (p nsfPageInfo) summary() string {
 		line = "🟡 " + head + "▶ next part=" + strconv.Itoa(*p.NextPart)
 	case p.Status == "limit":
 		line = "🔴 " + head + "limit reached · results may be missing, narrow the search"
+		if p.Incomplete {
+			line += " · NSF paging failed, retry later"
+		}
+	case p.Examined > 0:
+		line = "🟢 " + head + fmt.Sprintf("done within the %d awards examined", p.Examined)
 	default:
-		line = "🟢 " + head + "done"
+		line = "🟢 " + head + "done within the awards examined"
 	}
 	if p.UnknownExcluded > 0 {
 		line += fmt.Sprintf(" · ⚪ %d with unknown amount excluded", p.UnknownExcluded)
@@ -310,7 +431,8 @@ func nsfAwardAmount(award json.RawMessage) (int64, bool) {
 // among those the tool can get from the CLI (at most Reach). status is "limit"
 // on the last part when more than mcpNSFMaxParts parts would be needed, or when
 // relevance.matched shows the CLI found more matches than Reach, which the tool
-// never sees.
+// never sees, or when the CLI's incomplete is true (NSF paging failed, so the
+// pool itself is partial). The incomplete field is copied unchanged.
 func pageNSFResult(out []byte, o nsfPageOptions) ([]byte, error) {
 	var doc map[string]json.RawMessage
 	if err := json.Unmarshal(out, &doc); err != nil || doc == nil {
@@ -326,10 +448,18 @@ func pageNSFResult(out []byte, o nsfPageOptions) ([]byte, error) {
 	}
 	matched := -1
 	var rel struct {
-		Matched *int `json:"matched"`
+		Matched  *int `json:"matched"`
+		Examined int  `json:"examined"`
 	}
-	if r, ok := doc["relevance"]; ok && json.Unmarshal(r, &rel) == nil && rel.Matched != nil {
+	if r, ok := doc["relevance"]; !ok || json.Unmarshal(r, &rel) != nil {
+		rel.Matched, rel.Examined = nil, 0
+	}
+	if rel.Matched != nil {
 		matched = *rel.Matched
+	}
+	incomplete := false
+	if v, ok := doc["incomplete"]; ok && json.Unmarshal(v, &incomplete) != nil {
+		incomplete = false
 	}
 
 	filtered := o.MinAmount > 0 || o.MaxAmount > 0
@@ -372,7 +502,8 @@ func pageNSFResult(out []byte, o nsfPageOptions) ([]byte, error) {
 	}
 
 	needed := (total + size - 1) / size
-	info := nsfPageInfo{Part: o.Part, PartsTotal: min(max(needed, 1), mcpNSFMaxParts), Total: total, UnknownExcluded: unknown}
+	info := nsfPageInfo{Part: o.Part, PartsTotal: min(max(needed, 1), mcpNSFMaxParts), Total: total, UnknownExcluded: unknown,
+		Examined: rel.Examined, Incomplete: incomplete}
 	if o.Part > info.PartsTotal {
 		return nil, fmt.Errorf("part %d is beyond the last part of this search: parts_total is %d", o.Part, info.PartsTotal)
 	}
@@ -384,7 +515,7 @@ func pageNSFResult(out []byte, o nsfPageOptions) ([]byte, error) {
 		info.Status = "more"
 		next := o.Part + 1
 		info.NextPart = &next
-	case needed > mcpNSFMaxParts || matched > o.Reach:
+	case needed > mcpNSFMaxParts || matched > o.Reach || incomplete:
 		info.Status = "limit"
 	default:
 		info.Status = "done"
@@ -477,20 +608,36 @@ func limitNSFAwards(out []byte, want int) []byte {
 // can correct itself — for example retry with fewer rows. The messages are the
 // same ones the /api endpoints send: runCLI never puts CLI stderr in them.
 func mcpRunCLI(ctx context.Context, args []string, post func([]byte) ([]byte, error)) (*mcp.CallToolResult, any, error) {
-	// MCP calls first take one of their own, fewer slots, and only then one of
-	// the shared CLI slots in runCLI. However many MCP calls arrive at once,
-	// the web page keeps at least defaultCLISlots - mcpCLISlots slots for itself.
+	out, err := mcpExec(ctx, args)
+	if err != nil {
+		return nil, nil, err
+	}
+	return mcpResult(args, out, post)
+}
+
+// mcpExec runs the CLI for an MCP call. MCP calls first take one of their own,
+// fewer slots, and only then one of the shared CLI slots in runCLI. However
+// many MCP calls arrive at once, the web page keeps at least
+// defaultCLISlots - mcpCLISlots slots for itself.
+func mcpExec(ctx context.Context, args []string) ([]byte, error) {
 	if err := mcpSem.acquire(ctx); err != nil {
 		log.Printf("mcp: busy err=%v", err)
-		return nil, nil, err
+		return nil, err
 	}
 	defer mcpSem.release()
 
 	out, err := runCLI(ctx, args...)
 	if err != nil {
 		log.Printf("mcp: %v", err)
-		return nil, nil, err
+		return nil, err
 	}
+	return out, nil
+}
+
+// mcpResult applies post and the size limit to a CLI output and wraps it as
+// one text result.
+func mcpResult(args []string, out []byte, post func([]byte) ([]byte, error)) (*mcp.CallToolResult, any, error) {
+	var err error
 	if post != nil {
 		if out, err = post(out); err != nil {
 			log.Printf("mcp: fail cmd=%s err=%v", cliCmdLabel(args), err)
