@@ -100,13 +100,23 @@ type mcpNSFInput struct {
 // mcpNSFMaxParts is the most parts one NSF search is split into.
 const mcpNSFMaxParts = 3
 
+// nsfPoolRows is the --rows the MCP NSF tool hands the CLI: its whole pool.
+// The CLI ranks at most nsfPoolPages 6 x nsfPageSize 25 = 150 awards
+// (cli-src/internal/sources/nsf.go) and only then cuts the list to --rows, so
+// relevance.matched is at most 150 and rows 150 returns every match (live
+// 2026-12-01, rows 150: quantum, cancer and climate showed 125, 125 and 109,
+// shown equal to matched). With maxRows (100) the tool never saw matched - 100
+// of them. This does not widen the pool: it is still 150 of NSF's matches. The
+// /api endpoints and the rows per part keep maxRows.
+const nsfPoolRows = 150
+
 // mcpNSFDescription is what Claude reads about search_nsf_awards. The three
 // sentences from "If status is more" are the auto-fetch instruction, and the
 // last sentence says what done means; tests check both word for word.
 const mcpNSFDescription = "Search grants already AWARDED by NSF by keyword. " +
 	"Optional filters: min_amount and max_amount are inclusive, in US dollars. " +
 	"Each search examines only about 150 awards that NSF returns for the keyword, and the amount filters see only " +
-	"the best-ranked 100 of those that match, so a short or empty list does not prove that no such award exists. " +
+	"those that match among them, so a short or empty list does not prove that no such award exists. " +
 	"With an amount filter, awards whose amount is 0 or missing are excluded and counted in amount_unknown_excluded. " +
 	"Results come in parts of rows awards; the first field, summary, says which part this is and what comes next. " +
 	"If status is more, call this tool again yourself with part=next_part, without asking the user, until status is done or limit (at most 3 parts). " +
@@ -201,22 +211,22 @@ func mcpNIH(ctx context.Context, _ *mcp.CallToolRequest, in mcpNIHInput) (*mcp.C
 // match: "--min-amount applies only to the top 2 ranked NSF results of 22
 // matches" (measured 2026-12-01, live server). A request for 5 awards of at
 // least 500000 therefore came back with whichever of the 5 best matches reached
-// 500000, often one. So with min_amount the CLI is asked for the most rows it
-// takes (maxRows, measured to work up to 100 on 2026-12-01), the awards it
-// returns already pass the minimum, and pageNSFResult cuts them to the rows the
-// caller asked for. The /api endpoints are left as they are.
+// 500000, often one. So with min_amount the CLI is asked for its whole pool
+// (nsfPoolRows), the awards it returns already pass the minimum, and
+// pageNSFResult cuts them to the rows the caller asked for. The /api endpoints
+// are left as they are.
 //
 // The CLI (pinned commit, internal/cli/nsf.go) has no maximum-amount flag and
 // no offset flag, so max_amount and the parts are done here, inside the
-// maxRows best-ranked matches the CLI hands over. Asking for maxRows is also
-// what a later part needs: part 2 must know the awards of part 1 to start
+// nsfPoolRows best-ranked matches the CLI hands over. Asking for nsfPoolRows is
+// also what a later part needs: part 2 must know the awards of part 1 to start
 // after them. So every call, with or without a filter and for every part, asks
-// the CLI for maxRows, and the parts of one search read one stored snapshot of
+// the CLI for nsfPoolRows, and the parts of one search read one stored snapshot of
 // that run (mcpNSFSnapshot): NSF's pool changes between two runs, and parts
 // cut from different runs had different totals, a duplicate and gaps (measured
 // 2026-12-01). The CLI ranks with a stable sort of one fixed pool and only
 // then cuts it to --rows (sources/nsf.go, nsfRank), so the first rows of the
-// maxRows list are the awards a smaller --rows returned.
+// nsfPoolRows list are the awards a smaller --rows returned.
 func mcpNSF(ctx context.Context, _ *mcp.CallToolRequest, in mcpNSFInput) (*mcp.CallToolResult, any, error) {
 	req := &nsfRequest{
 		Query:     in.Query,
@@ -237,11 +247,9 @@ func mcpNSF(ctx context.Context, _ *mcp.CallToolRequest, in mcpNSFInput) (*mcp.C
 		return nil, nil, fmt.Errorf("part must be between 1 and %d", mcpNSFMaxParts)
 	}
 	// nsfArgs has normalised req: Rows is now the number the caller wants.
-	opt := nsfPageOptions{MinAmount: in.MinAmount, MaxAmount: in.MaxAmount, Size: req.Rows, Part: max(in.Part, 1), Reach: maxRows}
-	req.Rows = maxRows
-	if args, err = nsfArgs(req); err != nil {
-		return nil, nil, err
-	}
+	opt := nsfPageOptions{MinAmount: in.MinAmount, MaxAmount: in.MaxAmount, Size: req.Rows, Part: max(in.Part, 1), Reach: nsfPoolRows}
+	req.Rows = nsfPoolRows
+	args = nsfArgv(req)
 	out, err := mcpNSFSnapshot(ctx, strings.Join(args, "\x00"), args)
 	if err != nil {
 		return nil, nil, err
@@ -253,15 +261,16 @@ func mcpNSF(ctx context.Context, _ *mcp.CallToolRequest, in mcpNSFInput) (*mcp.C
 // The NSF snapshot cache. One search's parts are separate tool calls, and each
 // CLI run costs 6 NSF API requests and sees a pool that may have changed since
 // the last run. So the raw output of one successful run is kept, keyed by the
-// exact CLI argv (query, min_amount, --rows maxRows); max_amount, rows and part
-// are applied to it afterwards and are not in the key.
+// exact CLI argv (query, min_amount, --rows nsfPoolRows); max_amount, rows and
+// part are applied to it afterwards and are not in the key.
 //
 // mcpNSFSnapshotTTL is how long a snapshot is reused: long enough for Claude to
 // fetch every part of one search, short enough that a new search sees new
 // awards. A judgement, not a measurement. At most mcpNSFSnapshotMax snapshots
-// are kept, the oldest evicted first. A live raw output for 100 awards was
-// 28-36 KB, so the cache holds about 0.6 MB in practice; the hard bound is
-// mcpNSFSnapshotMax times maxCLIStdout (1 MiB), 16 MiB.
+// are kept, the oldest evicted first. A live raw output for 150 rows was
+// 39-44 KB (2026-12-01; 28-36 KB for 100), so the cache holds about 0.7 MB in
+// practice; the hard bound is mcpNSFSnapshotMax times maxCLIStdout (1 MiB),
+// 16 MiB.
 const (
 	mcpNSFSnapshotTTL = 10 * time.Minute
 	mcpNSFSnapshotMax = 16
@@ -356,7 +365,7 @@ type nsfPageOptions struct {
 	MaxAmount int // inclusive; 0 means no maximum
 	Size      int // awards per part: the rows the caller asked for
 	Part      int // 1 to mcpNSFMaxParts
-	Reach     int // the most ranked matches the CLI was or can be asked for (maxRows)
+	Reach     int // the most ranked matches the CLI was or can be asked for (nsfPoolRows)
 }
 
 // nsfPageInfo is the paging state of one part, as the summary line shows it.

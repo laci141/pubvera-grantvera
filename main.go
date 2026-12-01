@@ -171,7 +171,8 @@ const (
 // four small fields; 64 KiB is orders of magnitude more than any real client
 // sends, and it stops the decoder from being handed an unbounded stream.
 //
-// maxRows is the ceiling on the --rows value handed to the child CLI. Only the
+// maxRows is the ceiling on the --rows value handed to the child CLI (the one
+// exception is the MCP NSF snapshot, which asks for nsfPoolRows; see nsfArgv). Only the
 // lower bound existed before, so rows=1000000 travelled straight through to the
 // child and became an upstream request nobody asked for. Values above the
 // ceiling are REJECTED rather than clamped: clamping returns a different result
@@ -583,11 +584,18 @@ func nsfArgs(req *nsfRequest) ([]string, error) {
 	if err := normalizeQueryRows(&req.Query, &req.Rows); err != nil {
 		return nil, err
 	}
+	return nsfArgv(req), nil
+}
+
+// nsfArgv builds the NSF argv from a request nsfArgs has already validated,
+// without the maxRows check: the MCP NSF tool (mcp.go, mcpNSF) asks the CLI
+// for its whole pool, nsfPoolRows, which is above maxRows.
+func nsfArgv(req *nsfRequest) []string {
 	args := []string{"nsf", req.Query, "--rows", fmt.Sprintf("%d", req.Rows)}
 	if req.MinAmount > 0 {
 		args = append(args, "--min-amount", fmt.Sprintf("%d", req.MinAmount))
 	}
-	return append(args, "--json"), nil
+	return append(args, "--json")
 }
 
 // POST /api/search

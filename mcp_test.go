@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -77,12 +78,14 @@ const nsfFixtureEnv = "GRANTVERA_MCP_TEST_NSF_AMOUNTS"
 //   - nsfFailEnv "1": exit 3 without output, like a failing CLI.
 //   - nsfIncompleteEnv "1": top-level "incomplete": true (NSF paging failed).
 //   - nsfDelayEnv: milliseconds to wait before printing.
+//   - nsfTitleLenEnv: every award gets a "title" of this many characters.
 const (
 	nsfCountEnv      = "GRANTVERA_MCP_TEST_NSF_COUNT"
 	nsfGrowEnv       = "GRANTVERA_MCP_TEST_NSF_GROW"
 	nsfFailEnv       = "GRANTVERA_MCP_TEST_NSF_FAIL"
 	nsfIncompleteEnv = "GRANTVERA_MCP_TEST_NSF_INCOMPLETE"
 	nsfDelayEnv      = "GRANTVERA_MCP_TEST_NSF_DELAY_MS"
+	nsfTitleLenEnv   = "GRANTVERA_MCP_TEST_NSF_TITLE_LEN"
 )
 
 func nsfFixtureHelper(args []string) {
@@ -124,12 +127,17 @@ func nsfFixtureHelper(args []string) {
 	if rows > len(amounts) {
 		rows = len(amounts)
 	}
+	titleLen, _ := strconv.Atoi(os.Getenv(nsfTitleLenEnv))
 	awards := []map[string]string{}
 	for i, amount := range amounts[:rows] {
 		if minAmount > 0 && fixtureMoney(amount) < int64(minAmount) {
 			continue
 		}
-		awards = append(awards, map[string]string{"id": ids[i], "fundsObligatedAmt": amount})
+		award := map[string]string{"id": ids[i], "fundsObligatedAmt": amount}
+		if titleLen > 0 {
+			award["title"] = strings.Repeat("t", titleLen)
+		}
+		awards = append(awards, award)
 	}
 	_ = json.NewEncoder(os.Stdout).Encode(map[string]any{
 		"awards":     awards,
@@ -308,15 +316,16 @@ func TestMCPListsThreeReadOnlyTools(t *testing.T) {
 }
 
 // The MCP tools must hand the CLI exactly the argv the /api handlers build for
-// the same request. The expected argv comes from searchArgs/nihArgs/nsfArgs,
-// so a tool that skipped them, or dropped a field, fails here.
+// the same request. The expected argv comes from searchArgs/nihArgs/nsfArgv,
+// so a tool that skipped them, or dropped a field, fails here. The NSF tool
+// asks for its whole pool, nsfPoolRows, which the /api ceiling does not allow.
 func TestMCPCallsBuildTheSameArgsAsTheAPI(t *testing.T) {
 	useMCPHelper(t, "echo-args")
 	cs := connectMCP(t)
 
 	wantSearch, _ := searchArgs(&searchRequest{Query: "cancer", ClosingBefore: "2026-12-31", Agency: "HHS", Rows: 5})
 	wantNIH, _ := nihArgs(&nihRequest{Query: "alzheimer", MinAmount: 1000000, Year: 2025})
-	wantNSF, _ := nsfArgs(&nsfRequest{Query: "quantum", MinAmount: 500000, Rows: 100})
+	wantNSF := nsfArgv(&nsfRequest{Query: "quantum", MinAmount: 500000, Rows: nsfPoolRows})
 
 	cases := []struct {
 		tool string
@@ -586,8 +595,8 @@ func TestMCPNSFMinAmountAsksTheCLIForTheMostRows(t *testing.T) {
 	useMCPHelper(t, "echo-args")
 	cs := connectMCP(t)
 
-	withMin, _ := nsfArgs(&nsfRequest{Query: "quantum", MinAmount: 500000, Rows: maxRows})
-	withoutMin, _ := nsfArgs(&nsfRequest{Query: "quantum", Rows: maxRows})
+	withMin := nsfArgv(&nsfRequest{Query: "quantum", MinAmount: 500000, Rows: nsfPoolRows})
+	withoutMin := nsfArgv(&nsfRequest{Query: "quantum", Rows: nsfPoolRows})
 	cases := []struct {
 		name string
 		args map[string]any
@@ -830,7 +839,7 @@ func TestMCPNSFPartBeyondTheLastIsAnError(t *testing.T) {
 func TestMCPNSFLaterPartAsksTheCLIForTheMostRows(t *testing.T) {
 	useMCPHelper(t, "echo-args")
 	cs := connectMCP(t)
-	want, _ := nsfArgs(&nsfRequest{Query: "quantum", Rows: maxRows})
+	want := nsfArgv(&nsfRequest{Query: "quantum", Rows: nsfPoolRows})
 	text, isErr := callTool(t, cs, "search_nsf_awards", map[string]any{"query": "quantum", "rows": 5, "part": 2})
 	if isErr {
 		t.Fatalf("isError, text %q", text)
@@ -845,7 +854,7 @@ func TestMCPNSFLaterPartAsksTheCLIForTheMostRows(t *testing.T) {
 }
 
 // "limit": more than 3 parts would be needed, or the CLI matched more awards
-// than the tool can ever receive from it (maxRows), so results may be missing.
+// than the tool can ever receive from it (nsfPoolRows), so results may be missing.
 func TestMCPNSFLimitStatus(t *testing.T) {
 	cases := []struct {
 		name    string
@@ -857,10 +866,10 @@ func TestMCPNSFLimitStatus(t *testing.T) {
 	}{
 		{"more than 3 parts needed", sameAmounts(100, "1000"), map[string]any{"query": "quantum", "rows": 15, "part": 3},
 			"🔴 Part 3/3 · 45 of 100 · limit reached · results may be missing, narrow the search", 3, 100},
-		{"matched beyond what the CLI hands over", sameAmounts(125, "1000"), map[string]any{"query": "quantum", "rows": 100},
-			"🔴 Part 1/1 · 100 of 100 · limit reached · results may be missing, narrow the search", 1, 100},
-		{"matched beyond what the CLI hands over, with max_amount", sameAmounts(125, "1000"), map[string]any{"query": "quantum", "rows": 100, "max_amount": 5000},
-			"🔴 Part 1/1 · 100 of 100 · limit reached · results may be missing, narrow the search", 1, 100},
+		{"matched beyond what the CLI hands over", sameAmounts(175, "1000"), map[string]any{"query": "quantum", "rows": 100, "part": 2},
+			"🔴 Part 2/2 · 150 of 150 · limit reached · results may be missing, narrow the search", 2, 150},
+		{"matched beyond what the CLI hands over, with max_amount", sameAmounts(175, "1000"), map[string]any{"query": "quantum", "rows": 100, "part": 2, "max_amount": 5000},
+			"🔴 Part 2/2 · 150 of 150 · limit reached · results may be missing, narrow the search", 2, 150},
 		{"a small search is done in one part", sameAmounts(5, "1000"), map[string]any{"query": "quantum"},
 			"🟢 Part 1/1 · 5 of 5 · done within the 150 awards examined", 1, 5},
 	}
@@ -898,7 +907,7 @@ func nsfCLIOutput(n, titleLen int) []byte {
 }
 
 // D. The summary line, exactly, and first in the JSON. A total of 260 cannot
-// come out of the real CLI (the tool takes at most maxRows from it), so this
+// come out of the real CLI (the tool takes at most nsfPoolRows from it), so this
 // case runs pageNSFResult directly with a larger reach.
 func TestNSFSummaryLines(t *testing.T) {
 	out := nsfCLIOutput(260, 10)
@@ -1345,4 +1354,196 @@ func TestMCPNSFToolDescriptionSaysDoneIsNotExhaustive(t *testing.T) {
 		}
 	}
 	t.Fatal("search_nsf_awards is not listed")
+}
+
+// ---- The whole NSF pool: the MCP NSF snapshot asks the CLI for rows 150 ----
+//
+// The CLI ranks one pool of at most 150 awards (nsfPoolPages 6 x nsfPageSize
+// 25, cli-src/internal/sources/nsf.go) and cuts the ranked list to --rows only
+// afterwards. Live "quantum" matched 117-125 of them; with rows 100 the tool
+// never saw the rest. These tests use literal numbers on purpose, so a change
+// of the constant cannot move the expectation with it.
+
+// nsfWholePoolArgv is the argv the MCP NSF tool must hand the CLI.
+func nsfWholePoolArgv(query string, minAmount int) []string {
+	args := []string{"nsf", query, "--rows", "150"}
+	if minAmount > 0 {
+		args = append(args, "--min-amount", strconv.Itoa(minAmount))
+	}
+	return append(args, "--json")
+}
+
+// Every NSF call asks for the whole pool, rows 150, and the snapshot key is
+// that exact argv.
+func TestMCPNSFAsksTheCLIForTheWholePool(t *testing.T) {
+	useMCPHelper(t, "echo-args")
+	cs := connectMCP(t)
+	cases := []struct {
+		name string
+		args map[string]any
+		want []string
+	}{
+		{"part 1", map[string]any{"query": "quantum", "rows": 5}, nsfWholePoolArgv("quantum", 0)},
+		{"part 2", map[string]any{"query": "quantum", "rows": 5, "part": 2}, nsfWholePoolArgv("quantum", 0)},
+		{"min_amount, rows 100", map[string]any{"query": "quantum", "min_amount": 500000, "rows": 100}, nsfWholePoolArgv("quantum", 500000)},
+	}
+	for _, c := range cases {
+		text, isErr := callTool(t, cs, "search_nsf_awards", c.args)
+		if isErr {
+			t.Fatalf("%s: isError, text %q", c.name, text)
+		}
+		var got []string
+		if err := json.Unmarshal([]byte(text), &got); err != nil {
+			t.Fatalf("%s: result is not the echoed argv: %v (%q)", c.name, err, text)
+		}
+		if !reflect.DeepEqual(got, c.want) {
+			t.Errorf("%s: argv = %q, want %q", c.name, got, c.want)
+		}
+	}
+	mcpNSFCache.Lock()
+	keys := map[string]bool{}
+	for k := range mcpNSFCache.entries {
+		keys[k] = true
+	}
+	mcpNSFCache.Unlock()
+	wantKeys := map[string]bool{
+		strings.Join(nsfWholePoolArgv("quantum", 0), "\x00"):      true,
+		strings.Join(nsfWholePoolArgv("quantum", 500000), "\x00"): true,
+	}
+	if !reflect.DeepEqual(keys, wantKeys) {
+		t.Errorf("snapshot keys = %v, want %v", keys, wantKeys)
+	}
+}
+
+// An award ranked 120, beyond the old 100, is in the part where its rank puts
+// it, and the totals count it.
+func TestMCPNSFAwardBeyondRank100IsReachable(t *testing.T) {
+	useNSFFixture(t, sameAmounts(140, "1000"))
+	cs := connectMCP(t)
+	for part, want := range [][]string{fixtureIDs(0, 50), fixtureIDs(50, 100), fixtureIDs(100, 140)} {
+		doc, text := callNSF(t, cs, map[string]any{"query": "quantum", "rows": 50, "part": part + 1})
+		if got := doc.ids(); !reflect.DeepEqual(got, want) {
+			t.Errorf("part %d: award ids = %v, want %v", part+1, got, want)
+		}
+		if doc.Total != 140 || doc.PartsTotal != 3 {
+			t.Errorf("part %d: total = %d, parts_total = %d, want 140 and 3 (%.200s)", part+1, doc.Total, doc.PartsTotal, text)
+		}
+		if part == 2 && !slices.Contains(doc.ids(), "N120") {
+			t.Errorf("part 3 does not hold N120: %v", doc.ids())
+		}
+	}
+}
+
+// max_amount that keeps only the awards ranked 101-150 finds them; with rows
+// 100 the tool never saw them and the result was empty.
+func TestMCPNSFMaxAmountSeesRanks101To150(t *testing.T) {
+	amounts := append(sameAmounts(100, "900000"), sameAmounts(50, "5000")...)
+	useNSFFixture(t, amounts)
+	cs := connectMCP(t)
+	doc, text := callNSF(t, cs, map[string]any{"query": "quantum", "max_amount": 100000, "rows": 50})
+	if got := doc.ids(); !reflect.DeepEqual(got, fixtureIDs(100, 150)) {
+		t.Errorf("award ids = %v, want N100..N149", got)
+	}
+	want := "🟢 Part 1/1 · 50 of 50 · done within the 150 awards examined"
+	if doc.Total != 50 || doc.Status != "done" || doc.Summary != want {
+		t.Errorf("total = %d, status = %q, summary = %q, want 50, done, %q (%.200s)", doc.Total, doc.Status, doc.Summary, want, text)
+	}
+}
+
+// done and limit with the whole pool: matched 140 or 150 fits and is done;
+// matched above the 150 the CLI ranks, or more than 3 parts, is still limit.
+func TestMCPNSFStatusWithTheWholePool(t *testing.T) {
+	cases := []struct {
+		name    string
+		amounts []string
+		args    map[string]any
+		summary string
+		status  string
+		parts   int
+		total   int
+	}{
+		{"matched 140, part 1", sameAmounts(140, "1000"), map[string]any{"query": "quantum", "rows": 100},
+			"🟡 Part 1/2 · 100 of 140 · ▶ next part=2", "more", 2, 140},
+		{"matched 140, part 2 is done", sameAmounts(140, "1000"), map[string]any{"query": "quantum", "rows": 100, "part": 2},
+			"🟢 Part 2/2 · 140 of 140 · done within the 150 awards examined", "done", 2, 140},
+		{"matched 150 is done", sameAmounts(150, "1000"), map[string]any{"query": "quantum", "rows": 100, "part": 2},
+			"🟢 Part 2/2 · 150 of 150 · done within the 150 awards examined", "done", 2, 150},
+		{"matched 151 is above the pool", sameAmounts(151, "1000"), map[string]any{"query": "quantum", "rows": 100, "part": 2},
+			"🔴 Part 2/2 · 150 of 150 · limit reached · results may be missing, narrow the search", "limit", 2, 150},
+		{"matched above the pool, with max_amount", sameAmounts(160, "1000"), map[string]any{"query": "quantum", "rows": 100, "part": 2, "max_amount": 5000},
+			"🔴 Part 2/2 · 150 of 150 · limit reached · results may be missing, narrow the search", "limit", 2, 150},
+		{"more than 3 parts needed", sameAmounts(140, "1000"), map[string]any{"query": "quantum", "rows": 15, "part": 3},
+			"🔴 Part 3/3 · 45 of 140 · limit reached · results may be missing, narrow the search", "limit", 3, 140},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			useNSFFixture(t, c.amounts)
+			cs := connectMCP(t)
+			doc, text := callNSF(t, cs, c.args)
+			if doc.Summary != c.summary || doc.Status != c.status || doc.PartsTotal != c.parts || doc.Total != c.total {
+				t.Errorf("summary=%q status=%q parts_total=%d total=%d, want %q %q %d %d (%.200s)",
+					doc.Summary, doc.Status, doc.PartsTotal, doc.Total, c.summary, c.status, c.parts, c.total, text)
+			}
+		})
+	}
+}
+
+// No part of a 150-award search exceeds the result cap: awards of realistic
+// size (the longest live award, "climate" 2026-12-01, was 374 bytes compact;
+// a 330-character title gives about 380) and awards about ten times that.
+func TestMCPNSFPartsOf150StayUnderTheCap(t *testing.T) {
+	cases := []struct {
+		name     string
+		titleLen string
+		parts    int
+		through  int // shown_through of the last part
+	}{
+		{"realistic awards", "330", 2, 150},
+		{"3000-character titles", "3000", 3, 135},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			useNSFFixture(t, sameAmounts(150, "1000"))
+			t.Setenv(nsfTitleLenEnv, c.titleLen)
+			cs := connectMCP(t)
+			var all []string
+			for part := 1; part <= c.parts; part++ {
+				doc, text := callNSF(t, cs, map[string]any{"query": "quantum", "rows": 100, "part": part})
+				if len(text) > mcpMaxResultBytes {
+					t.Errorf("part %d is %d bytes, above %d", part, len(text), mcpMaxResultBytes)
+				}
+				if doc.Total != 150 || doc.PartsTotal != c.parts {
+					t.Errorf("part %d: total = %d, parts_total = %d, want 150 and %d", part, doc.Total, doc.PartsTotal, c.parts)
+				}
+				if part == c.parts && doc.ShownThrough != c.through {
+					t.Errorf("last part: shown_through = %d, want %d", doc.ShownThrough, c.through)
+				}
+				all = append(all, doc.ids()...)
+			}
+			if !reflect.DeepEqual(all, fixtureIDs(0, c.through)) {
+				t.Errorf("parts together = %d awards, want N0..N%d in order", len(all), c.through-1)
+			}
+		})
+	}
+}
+
+// The web page's /api endpoints keep their ceiling of 100, /api/nsf included,
+// and so does the rows per part of the MCP NSF tool: only the CLI argv of the
+// MCP NSF snapshot asks for the whole pool. Both sides of the boundary, as
+// literal numbers.
+func TestAPIRowsCeilingStays100(t *testing.T) {
+	missingCLI(t)
+	for _, ep := range apiEndpoints() {
+		if code, body := postBody(t, ep, `{"query":"cancer","rows":100}`); code != http.StatusBadGateway {
+			t.Errorf("%s: rows=100 gave %d, want 502 (reached the CLI) (body: %s)", ep.name, code, body)
+		}
+		code, body := postBody(t, ep, `{"query":"cancer","rows":101}`)
+		if code != http.StatusBadRequest || !strings.Contains(body, "rows must be at most 100") {
+			t.Errorf("%s: rows=101 gave %d %q, want 400 rows must be at most 100", ep.name, code, body)
+		}
+	}
+	cs := connectMCP(t)
+	if text, isErr := callTool(t, cs, "search_nsf_awards", map[string]any{"query": "quantum", "rows": 101}); !isErr || !strings.Contains(text, "rows must be at most 100") {
+		t.Errorf("MCP NSF rows=101: isError=%v text=%q, want rows must be at most 100", isErr, text)
+	}
 }
