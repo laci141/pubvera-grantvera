@@ -2,9 +2,11 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log"
 	"net/http"
+	"strconv"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -61,6 +63,7 @@ const mcpInstructions = "Grantvera searches research funding. " +
 	"search_open_grants lists OPEN funding opportunities from Grants.gov (deadlines, award ceilings). " +
 	"search_nih_awards and search_nsf_awards list grants that were already AWARDED by NIH or NSF, " +
 	"useful for seeing typical award sizes and who won them. " +
+	"An NSF search examines only about 150 awards that NSF returns for the keyword, so a short or empty list does not prove that no such award exists. " +
 	"Results are raw JSON from public datasets; verify against the official agency record before relying on them."
 
 // Tool inputs. The json names match the /api request bodies; the jsonschema
@@ -83,7 +86,7 @@ type mcpNIHInput struct {
 
 type mcpNSFInput struct {
 	Query     string `json:"query" jsonschema:"keywords to search for, for example quantum computing"`
-	MinAmount int    `json:"min_amount,omitempty" jsonschema:"only awards of at least this many US dollars"`
+	MinAmount int    `json:"min_amount,omitempty" jsonschema:"only awards of at least this many US dollars (inclusive)"`
 	Rows      int    `json:"rows,omitempty" jsonschema:"number of results, 1 to 100, default 15"`
 }
 
@@ -122,7 +125,8 @@ func newMCPServer() *mcp.Server {
 		"Search grants already AWARDED by NIH (NIH RePORTER) by keyword. Optional filters: minimum amount, fiscal year."),
 		mcpNIH)
 	mcp.AddTool(s, readOnlyTool("search_nsf_awards", "Search awarded NSF grants",
-		"Search grants already AWARDED by NSF by keyword. Optional filter: minimum amount."),
+		"Search grants already AWARDED by NSF by keyword. Optional filter: min_amount (inclusive, in US dollars). "+
+			"Each search examines only about 150 awards that NSF returns for the keyword, so a short or empty list does not prove that no such award exists."),
 		mcpNSF)
 	return s
 }
@@ -154,7 +158,7 @@ func mcpSearch(ctx context.Context, _ *mcp.CallToolRequest, in mcpSearchInput) (
 	if err != nil {
 		return nil, nil, err
 	}
-	return mcpRunCLI(ctx, args)
+	return mcpRunCLI(ctx, args, nil)
 }
 
 func mcpNIH(ctx context.Context, _ *mcp.CallToolRequest, in mcpNIHInput) (*mcp.CallToolResult, any, error) {
@@ -167,28 +171,86 @@ func mcpNIH(ctx context.Context, _ *mcp.CallToolRequest, in mcpNIHInput) (*mcp.C
 	if err != nil {
 		return nil, nil, err
 	}
-	return mcpRunCLI(ctx, args)
+	return mcpRunCLI(ctx, args, nil)
 }
 
+// mcpNSF has one rule the other two tools do not need. The NSF CLI applies
+// --min-amount to the rows best-ranked matches it was asked for, not to every
+// match: "--min-amount applies only to the top 2 ranked NSF results of 22
+// matches" (measured 2026-12-01, live server). A request for 5 awards of at
+// least 500000 therefore came back with whichever of the 5 best matches reached
+// 500000, often one. So with min_amount the CLI is asked for the most rows it
+// takes (maxRows, measured to work up to 100 on 2026-12-01), the awards it
+// returns already pass the amount filter, and limitNSFAwards cuts them to the
+// rows the caller asked for. The /api endpoints are left as they are.
 func mcpNSF(ctx context.Context, _ *mcp.CallToolRequest, in mcpNSFInput) (*mcp.CallToolResult, any, error) {
-	args, err := nsfArgs(&nsfRequest{
+	req := &nsfRequest{
 		Query:     in.Query,
 		MinAmount: in.MinAmount,
 		Rows:      in.Rows,
-	})
+	}
+	args, err := nsfArgs(req)
 	if err != nil {
 		return nil, nil, err
 	}
-	return mcpRunCLI(ctx, args)
+	// nsfArgs has normalised req: Rows is now the number the caller wants.
+	want := req.Rows
+	if req.MinAmount <= 0 || want >= maxRows {
+		return mcpRunCLI(ctx, args, nil)
+	}
+	req.Rows = maxRows
+	args, err = nsfArgs(req)
+	if err != nil {
+		return nil, nil, err
+	}
+	return mcpRunCLI(ctx, args, func(out []byte) []byte { return limitNSFAwards(out, want) })
 }
 
-// mcpRunCLI runs the CLI and wraps its JSON as one text result.
+// limitNSFAwards keeps the first want entries of the "awards" list of an NSF
+// result and sets "shown" to match, if the result has that field. Every other
+// field is copied as it came, numbers included (they stay raw JSON). Anything
+// it does not recognise comes back unchanged, byte for byte: a result in a
+// shape nobody planned for is better returned whole than damaged.
+func limitNSFAwards(out []byte, want int) []byte {
+	if want < 1 {
+		return out
+	}
+	var doc map[string]json.RawMessage
+	if err := json.Unmarshal(out, &doc); err != nil {
+		return out
+	}
+	rawAwards, ok := doc["awards"]
+	if !ok {
+		return out
+	}
+	var awards []json.RawMessage
+	if err := json.Unmarshal(rawAwards, &awards); err != nil || len(awards) <= want {
+		return out
+	}
+	kept, err := json.Marshal(awards[:want])
+	if err != nil {
+		return out
+	}
+	doc["awards"] = kept
+	if _, ok := doc["shown"]; ok {
+		doc["shown"] = json.RawMessage(strconv.Itoa(want))
+	}
+	trimmed, err := json.Marshal(doc)
+	if err != nil {
+		return out
+	}
+	return trimmed
+}
+
+// mcpRunCLI runs the CLI and wraps its JSON as one text result. A non-nil
+// post may reshape the CLI's JSON first (see limitNSFAwards); the size limit
+// below applies to what is actually returned.
 //
 // A returned error becomes a tool result with isError set, not a protocol
 // error (the SDK does this for typed handlers), so Claude sees the message and
 // can correct itself — for example retry with fewer rows. The messages are the
 // same ones the /api endpoints send: runCLI never puts CLI stderr in them.
-func mcpRunCLI(ctx context.Context, args []string) (*mcp.CallToolResult, any, error) {
+func mcpRunCLI(ctx context.Context, args []string, post func([]byte) []byte) (*mcp.CallToolResult, any, error) {
 	// MCP calls first take one of their own, fewer slots, and only then one of
 	// the shared CLI slots in runCLI. However many MCP calls arrive at once,
 	// the web page keeps at least defaultCLISlots - mcpCLISlots slots for itself.
@@ -202,6 +264,9 @@ func mcpRunCLI(ctx context.Context, args []string) (*mcp.CallToolResult, any, er
 	if err != nil {
 		log.Printf("mcp: %v", err)
 		return nil, nil, err
+	}
+	if post != nil {
+		out = post(out)
 	}
 	if len(out) > mcpMaxResultBytes {
 		log.Printf("mcp: fail cmd=%s err=result_limit bytes=%d limit=%d", cliCmdLabel(args), len(out), mcpMaxResultBytes)
