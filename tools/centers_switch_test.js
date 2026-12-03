@@ -55,21 +55,37 @@ const knob = rule(".switch-track::before");
 const onTrack = rule(".switch-input:checked + .switch-track");
 const onKnob = rule(".switch-input:checked + .switch-track::before");
 const state = rule(".switch-state");
-check("5  track width 104px", /(^|[;\s])width:\s*104px/.test(track));
-check("5  track height 40px", /(^|[;\s])height:\s*40px/.test(track));
-check("5  track border-radius 20px", /border-radius:\s*20px/.test(track));
-check("5  knob is a 32px circle", /width:\s*32px/.test(knob) && /height:\s*32px/.test(knob));
-check("5  checked knob translateX(64px)", /translateX\(64px\)/.test(onKnob));
-const fs_ = (state.match(/font-size:\s*(\d+)px/) || [0, 0])[1] | 0;
-check("5  state text font-size >= 14px (got " + fs_ + ")", fs_ >= 14);
-check("5  state text white-space nowrap", /white-space:\s*nowrap/.test(state));
-check("5  unchecked padding-left 44px (knob side), right 10px",
-  /padding-left:\s*44px/.test(track) && /padding-right:\s*10px/.test(track));
-check("5  checked padding-left 10px, padding-right 44px (knob side)",
-  /padding-left:\s*10px/.test(onTrack) && /padding-right:\s*44px/.test(onTrack));
-check("5  .switch-text font-size 1.05rem", /font-size:\s*1\.05rem/.test(rule(".switch-text")));
-check("5  label row min-height >= 48px",
-  ((rule(".switch-group .switch").match(/min-height:\s*(\d+)px/) || [0, 0])[1] | 0) >= 48);
+const label = rule(".switch-group .switch");
+const firstHtml = (css.match(/(^|\n)\s*(html\s*\{[^}]*\})/) || [0, 0, ""])[2];
+const px = (decl, prop) => ((decl.match(new RegExp("(?:^|[;\\s])" + prop + ":\\s*(\\d+)px")) || [0, 0])[1] | 0);
+check("5  an html rule has -webkit-text-size-adjust: 100%", /(^|\n)\s*html\s*\{[^}]*-webkit-text-size-adjust:\s*100%/.test(css));
+check("5  an html rule has unprefixed text-size-adjust: 100%", /(^|\n)\s*html\s*\{[^}]*[^-]text-size-adjust:\s*100%/.test(css));
+check("5  first html rule is exactly html { scroll-behavior: smooth; } (R7 literal)", firstHtml === "html { scroll-behavior: smooth; }");
+check("5  track width 128px", px(track, "width") === 128);
+check("5  track height 48px", px(track, "height") === 48);
+check("5  track border-radius 24px", /border-radius:\s*24px/.test(track));
+check("5  track font-size 17px", /font-size:\s*17px/.test(track));
+check("5  knob is a 40px circle", px(knob, "width") === 40 && px(knob, "height") === 40);
+check("5  knob top/left 4px", px(knob, "top") === 4 && px(knob, "left") === 4);
+check("5  checked knob translateX(80px)", /translateX\(80px\)/.test(onKnob));
+check("5  state text 17px / 700 / nowrap",
+  /font-size:\s*17px/.test(state) && /font-weight:\s*700/.test(state) && /white-space:\s*nowrap/.test(state));
+check("5  unchecked padding-left 52px (knob side), right 10px",
+  /padding-left:\s*52px/.test(track) && /padding-right:\s*10px/.test(track));
+check("5  checked padding-left 10px, padding-right 52px (knob side)",
+  /padding-left:\s*10px/.test(onTrack) && /padding-right:\s*52px/.test(onTrack));
+check("5  .switch-text font-size 1.25rem", /font-size:\s*1\.25rem/.test(rule(".switch-text")));
+check("5  .switch-hint font-size 1rem", /font-size:\s*1rem/.test(rule(".switch-hint")));
+check("5  label row min-height >= 56px", px(label, "min-height") >= 56);
+check("5  label uses display: grid", /display:\s*grid/.test(label));
+check("5  label has no flex-wrap", !/flex-wrap/.test(label));
+check("5  label has no fixed height (min-height only)", !/(^|[;\s])height:/.test(label));
+check("5  a max-width 480px media rule sets the label to one column",
+  /@media \(max-width: 480px\) \{\s*\.switch-group \.switch \{[^}]*grid-template-columns:\s*minmax\(0, 1fr\);/.test(css));
+const tx = (onKnob.match(/translateX\((\d+)px\)/) || [0, 0])[1] | 0;
+check("5  knob travel fits: left + knob + gap + travel == track width (" +
+  px(knob, "left") + "+" + px(knob, "width") + "+" + px(knob, "left") + "+" + tx + " vs " + px(track, "width") + ")",
+  px(knob, "left") + px(knob, "width") + px(knob, "left") + tx === px(track, "width") && px(track, "width") === 128);
 
 if (failed) {
   console.error("\n" + failed + " check(s) FAILED");

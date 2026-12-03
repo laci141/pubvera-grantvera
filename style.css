@@ -1,5 +1,6 @@
     * { margin: 0; padding: 0; box-sizing: border-box; }
     html { scroll-behavior: smooth; }
+    html { -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
     body {
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", sans-serif;
       background: linear-gradient(135deg, #0f0f0f 0%, #16201a 100%);
@@ -310,29 +311,32 @@
     /* NIH centers switch: a native checkbox, visually hidden but focusable;
        the track shows the state, its colour follows :checked. */
     .switch-group .switch {
-      display: flex; align-items: center; flex-wrap: wrap; gap: 0.6rem;
-      position: relative; min-height: 48px; margin-bottom: 0.25rem; cursor: pointer; color: #ddd;
+      display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 0.75rem 1rem;
+      position: relative; min-height: 56px; width: 100%; box-sizing: border-box; margin-bottom: 0.25rem; cursor: pointer; color: #ddd;
     }
     .switch-input {
       position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; border: 0;
       overflow: hidden; clip: rect(0 0 0 0); clip-path: inset(50%); white-space: nowrap;
     }
     .switch-track {
-      position: relative; flex: 0 0 auto; width: 104px; height: 40px; border-radius: 20px;
-      background: #b91c1c; color: #fff; font-size: 14px; font-weight: 700;
-      display: flex; align-items: center; justify-content: flex-end; padding-left: 44px; padding-right: 10px;
+      position: relative; width: 128px; height: 48px; border-radius: 24px;
+      background: #b91c1c; color: #fff; font-size: 17px; font-weight: 700;
+      display: flex; align-items: center; justify-content: flex-end; padding-left: 52px; padding-right: 10px;
       box-sizing: border-box; transition: background-color 0.2s ease;
     }
     .switch-track::before {
-      content: ""; position: absolute; top: 4px; left: 4px; width: 32px; height: 32px;
+      content: ""; position: absolute; top: 4px; left: 4px; width: 40px; height: 40px;
       border-radius: 50%; background: #fff; transition: transform 0.2s ease;
     }
-    .switch-input:checked + .switch-track { background: #15803d; justify-content: flex-start; padding-left: 10px; padding-right: 44px; }
-    .switch-input:checked + .switch-track::before { transform: translateX(64px); }
+    .switch-input:checked + .switch-track { background: #15803d; justify-content: flex-start; padding-left: 10px; padding-right: 52px; }
+    .switch-input:checked + .switch-track::before { transform: translateX(80px); }
     .switch-input:focus-visible + .switch-track { outline: 2px solid #00d4ff; outline-offset: 2px; }
-    .switch-state { font-size: 14px; font-weight: 700; white-space: nowrap; }
-    .switch-text { font-size: 1.05rem; flex: 1 1 12rem; min-width: 0; overflow-wrap: anywhere; }
-    .switch-hint { margin: 0; color: #aab; font-size: 0.85rem; overflow-wrap: anywhere; }
+    .switch-state { font-size: 17px; font-weight: 700; white-space: nowrap; }
+    .switch-text { font-size: 1.25rem; min-width: 0; overflow-wrap: anywhere; }
+    .switch-hint { margin: 0.25rem 0 0; color: #aab; font-size: 1rem; overflow-wrap: anywhere; }
+    @media (max-width: 480px) {
+      .switch-group .switch { grid-template-columns: minmax(0, 1fr); }
+    }
     .centers-badge {
       display: inline-block; padding: 2px 10px; border-radius: 999px;
       color: #fff; font-weight: 700; font-size: 12px;
