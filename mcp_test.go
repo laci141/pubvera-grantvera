@@ -1547,3 +1547,171 @@ func TestAPIRowsCeilingStays100(t *testing.T) {
 		t.Errorf("MCP NSF rows=101: isError=%v text=%q, want rows must be at most 100", isErr, text)
 	}
 }
+
+// nihRequestFromJSON decodes an /api/nih body the way the handler does, with
+// unknown fields refused, so a test can set include_centers without naming a
+// Go field.
+func nihRequestFromJSON(t *testing.T, body string) *nihRequest {
+	t.Helper()
+	var req nihRequest
+	dec := json.NewDecoder(strings.NewReader(body))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil {
+		t.Fatalf("decode %s: %v", body, err)
+	}
+	return &req
+}
+
+// include_centers adds --include-centers right before --json; without it the
+// argv is the one nihArgs built before the field existed.
+func TestNIHArgsIncludeCenters(t *testing.T) {
+	today := []string{"nih", "alzheimer", "--rows", "15", "--min-amount", "1000000", "--year", "2025", "--json"}
+	withCenters := []string{"nih", "alzheimer", "--rows", "15", "--min-amount", "1000000", "--year", "2025", "--include-centers", "--json"}
+	cases := []struct {
+		body string
+		want []string
+	}{
+		{`{"query":"alzheimer","min_amount":1000000,"year":2025}`, today},
+		{`{"query":"alzheimer","min_amount":1000000,"year":2025,"include_centers":false}`, today},
+		{`{"query":"alzheimer","min_amount":1000000,"year":2025,"include_centers":true}`, withCenters},
+	}
+	for _, c := range cases {
+		got, err := nihArgs(nihRequestFromJSON(t, c.body))
+		if err != nil {
+			t.Fatalf("%s: %v", c.body, err)
+		}
+		if !reflect.DeepEqual(got, c.want) {
+			t.Errorf("%s: argv = %q, want %q", c.body, got, c.want)
+		}
+	}
+	// omitempty: a request without centers marshals without the field.
+	if b, _ := json.Marshal(nihRequestFromJSON(t, `{"query":"alzheimer","include_centers":false}`)); strings.Contains(string(b), "include_centers") {
+		t.Errorf("include_centers false is marshalled: %s", b)
+	}
+}
+
+// /api/nih decodes with DisallowUnknownFields, so the field must exist on
+// nihRequest; with the echo-args helper the response is the argv the CLI got.
+func TestAPINIHAcceptsIncludeCenters(t *testing.T) {
+	useMCPHelper(t, "echo-args")
+	ep := apiEndpoint{"nih", "/api/nih", handleNIH}
+	for _, c := range []struct {
+		body string
+		flag bool
+	}{
+		{`{"query":"alzheimer","include_centers":true}`, true},
+		{`{"query":"alzheimer","include_centers":false}`, false},
+		{`{"query":"alzheimer"}`, false},
+	} {
+		code, body := postBody(t, ep, c.body)
+		if code != http.StatusOK {
+			t.Fatalf("%s: status = %d, want 200 (body: %s)", c.body, code, body)
+		}
+		var got []string
+		if err := json.Unmarshal([]byte(body), &got); err != nil {
+			t.Fatalf("%s: response is not the echoed argv: %v (%q)", c.body, err, body)
+		}
+		if has := slices.Contains(got, "--include-centers"); has != c.flag {
+			t.Errorf("%s: argv %q has --include-centers = %v, want %v", c.body, got, has, c.flag)
+		}
+	}
+}
+
+// The MCP NIH tool passes include_centers on: the argv equals nihArgs's.
+func TestMCPNIHIncludeCentersBuildsTheSameArgsAsTheAPI(t *testing.T) {
+	useMCPHelper(t, "echo-args")
+	cs := connectMCP(t)
+	for _, centers := range []bool{true, false} {
+		want, err := nihArgs(nihRequestFromJSON(t, fmt.Sprintf(`{"query":"alzheimer","year":2025,"include_centers":%v}`, centers)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if slices.Contains(want, "--include-centers") != centers {
+			t.Fatalf("include_centers %v: nihArgs argv %q", centers, want)
+		}
+		text, isErr := callTool(t, cs, "search_nih_awards", map[string]any{"query": "alzheimer", "year": 2025, "include_centers": centers})
+		if isErr {
+			t.Fatalf("include_centers %v: isError, text %q", centers, text)
+		}
+		var got []string
+		if err := json.Unmarshal([]byte(text), &got); err != nil {
+			t.Fatalf("include_centers %v: result is not the echoed argv: %v (%q)", centers, err, text)
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("include_centers %v: argv = %q, want %q", centers, got, want)
+		}
+	}
+}
+
+// listedTool returns one tool as tools/list shows it.
+func listedTool(t *testing.T, name string) *mcp.Tool {
+	t.Helper()
+	res, err := connectMCP(t).ListTools(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("tools/list: %v", err)
+	}
+	for _, tool := range res.Tools {
+		if tool.Name == name {
+			return tool
+		}
+	}
+	t.Fatalf("%s is not listed", name)
+	return nil
+}
+
+// include_centers is an optional boolean in the schema Claude reads.
+func TestMCPNIHSchemaHasOptionalIncludeCenters(t *testing.T) {
+	b, err := json.Marshal(listedTool(t, "search_nih_awards").InputSchema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var schema struct {
+		Required   []string `json:"required"`
+		Properties map[string]struct {
+			Type        any    `json:"type"`
+			Description string `json:"description"`
+		} `json:"properties"`
+	}
+	if err := json.Unmarshal(b, &schema); err != nil {
+		t.Fatal(err)
+	}
+	p, ok := schema.Properties["include_centers"]
+	if !ok {
+		t.Fatalf("schema has no include_centers property: %s", b)
+	}
+	if p.Type != "boolean" {
+		t.Errorf("include_centers type = %v, want boolean", p.Type)
+	}
+	if slices.Contains(schema.Required, "include_centers") {
+		t.Errorf("include_centers is required: %v", schema.Required)
+	}
+	if !strings.Contains(p.Description, "default false") {
+		t.Errorf("include_centers description %q does not say default false", p.Description)
+	}
+}
+
+// What was measured on the live server (2026-12-03) must be in what Claude
+// reads, and the first sentence of each description stays as it was.
+func TestMCPNIHAndOpenGrantsDescriptionsStateWhatWasMeasured(t *testing.T) {
+	cases := []struct {
+		tool  string
+		first string
+		want  []string
+	}{
+		{"search_nih_awards", "Search grants already AWARDED by NIH (NIH RePORTER) by keyword. ",
+			[]string{"title and abstract", "excluded", "include_centers", "largest first", "award records", "ignores min_amount"}},
+		{"search_open_grants", "Search OPEN funding opportunities on Grants.gov by keyword. ",
+			[]string{"newest first", "shown", "totalHits"}},
+	}
+	for _, c := range cases {
+		d := listedTool(t, c.tool).Description
+		if !strings.HasPrefix(d, c.first) {
+			t.Errorf("%s description %q does not start with %q", c.tool, d, c.first)
+		}
+		for _, w := range c.want {
+			if !strings.Contains(d, w) {
+				t.Errorf("%s description %q does not contain %q", c.tool, d, w)
+			}
+		}
+	}
+}

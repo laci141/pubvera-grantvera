@@ -87,6 +87,8 @@ type mcpNIHInput struct {
 	MinAmount int    `json:"min_amount,omitempty" jsonschema:"only awards of at least this many US dollars"`
 	Year      int    `json:"year,omitempty" jsonschema:"only awards from this fiscal year, for example 2025"`
 	Rows      int    `json:"rows,omitempty" jsonschema:"number of results, 1 to 100, default 15"`
+	// A bool with omitempty is optional in the schema, and false is the default.
+	IncludeCenters bool `json:"include_centers,omitempty" jsonschema:"also include center, program and consortium awards (P30, U01, UM1, ...); default false; these awards are far larger, so the typical award rises too"`
 }
 
 type mcpNSFInput struct {
@@ -125,6 +127,31 @@ const mcpNSFDescription = "Search grants already AWARDED by NSF by keyword. " +
 	"A done status means done within the examined awards, not that NSF has no more matching awards; " +
 	"do not tell the user that the search is complete or exhaustive."
 
+// mcpNIHDescription is what Claude reads about search_nih_awards. The search
+// fields are the CLI's (cli-src/internal/sources/nih.go, nihSearchFields); the
+// order, one row per project, total and typical_award were measured on the
+// live server (2026-12-03). Tests check the key phrases.
+const mcpNIHDescription = "Search grants already AWARDED by NIH (NIH RePORTER) by keyword. " +
+	"The keyword is matched in the title and abstract. " +
+	"Optional filters: min_amount in US dollars, year (fiscal year), include_centers. " +
+	"By default only research grants (R01, R21, DP1, ...) are searched. " +
+	"Center, program and consortium awards (P30, U01, UM1, ...) are excluded unless include_centers is true. " +
+	"With include_centers true, typical_award includes them too, and they are far larger. " +
+	"The list is sorted by amount, largest first, so it shows the largest awards, not typical ones. " +
+	"Each project appears once, with its largest support year. " +
+	"total counts award records (one per support year), not projects. " +
+	"typical_award ignores min_amount but keeps the year filter."
+
+// mcpOpenGrantsDescription is what Claude reads about search_open_grants. The
+// order and the loose keyword match were measured on the live server
+// (2026-12-03); shown and totalHits are the CLI's JSON fields
+// (cli-src/internal/cli/search.go).
+const mcpOpenGrantsDescription = "Search OPEN funding opportunities on Grants.gov by keyword. " +
+	"Optional filters: closing_before (YYYY-MM-DD), agency. " +
+	"Results are sorted newest first, not by relevance. " +
+	"The keyword match is loose, so check that each title fits. " +
+	"shown is the number of opportunities in this result; totalHits is the number Grants.gov matched."
+
 // readOnlyTool marks a tool as reading only. OpenWorldHint stays true: the
 // tools reach external services (Grants.gov, NIH RePORTER, NSF Awards).
 func readOnlyTool(name, title, description string) *mcp.Tool {
@@ -153,12 +180,8 @@ func newMCPServer() *mcp.Server {
 		WebsiteURL: "https://grantvera.pubvera.com",
 	}, &mcp.ServerOptions{Instructions: mcpInstructions})
 
-	mcp.AddTool(s, readOnlyTool("search_open_grants", "Search open grant opportunities",
-		"Search OPEN funding opportunities on Grants.gov by keyword. Optional filters: closing date, agency."),
-		mcpSearch)
-	mcp.AddTool(s, readOnlyTool("search_nih_awards", "Search awarded NIH grants",
-		"Search grants already AWARDED by NIH (NIH RePORTER) by keyword. Optional filters: minimum amount, fiscal year."),
-		mcpNIH)
+	mcp.AddTool(s, readOnlyTool("search_open_grants", "Search open grant opportunities", mcpOpenGrantsDescription), mcpSearch)
+	mcp.AddTool(s, readOnlyTool("search_nih_awards", "Search awarded NIH grants", mcpNIHDescription), mcpNIH)
 	mcp.AddTool(s, readOnlyTool("search_nsf_awards", "Search awarded NSF grants", mcpNSFDescription), mcpNSF)
 	return s
 }
@@ -195,10 +218,11 @@ func mcpSearch(ctx context.Context, _ *mcp.CallToolRequest, in mcpSearchInput) (
 
 func mcpNIH(ctx context.Context, _ *mcp.CallToolRequest, in mcpNIHInput) (*mcp.CallToolResult, any, error) {
 	args, err := nihArgs(&nihRequest{
-		Query:     in.Query,
-		MinAmount: in.MinAmount,
-		Year:      in.Year,
-		Rows:      in.Rows,
+		Query:          in.Query,
+		MinAmount:      in.MinAmount,
+		Year:           in.Year,
+		Rows:           in.Rows,
+		IncludeCenters: in.IncludeCenters,
 	})
 	if err != nil {
 		return nil, nil, err

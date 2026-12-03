@@ -1,13 +1,16 @@
-// Dockerfile apk upgrade test (U1-U6): the runtime stage upgrades zlib and
-// OpenSSL (libcrypto3, libssl3) by name, never with a bare "apk upgrade".
+// Dockerfile apk upgrade test (U1-U6): the runtime stage upgrades zlib,
+// OpenSSL (libcrypto3, libssl3) and busybox (busybox, busybox-binsh,
+// ssl_client) by name, never with a bare "apk upgrade".
 //
 // Run: node tools/dockerfile_apk_upgrade_test.js [path/to/Dockerfile]
 //
 // grype (--only-fixed --fail-on high) found zlib 1.3.2-r1 (CVE-2026-4738,
 // fixed in 1.4-r0) and libcrypto3/libssl3 3.5.9-r0 (fixed in 3.5.9-r1).
+// The scan failed again on 2026-12-03; pubvera-bibliovera (same alpine:3.24
+// base) failed on 2026-12-02 on busybox CVE-2026-140044 (fixed in 1.37.0-r32).
 //   U1 exactly one "apk upgrade" line in the final stage (after the last FROM);
 //   U2 it has --no-cache;
-//   U3 it names zlib, libcrypto3 and libssl3;
+//   U3 it names zlib, libcrypto3, libssl3, busybox, busybox-binsh and ssl_client;
 //   U4 no "apk upgrade" without a package name;
 //   U5 the upgrade comes before the USER line;
 //   U6 a USER line exists in the final stage.
@@ -34,8 +37,11 @@ const ups = stage.filter((l) => l.includes("apk upgrade"));
 check("U1 exactly one apk upgrade line in the final stage (found " + ups.length + ")", ups.length === 1);
 const up = ups[0] || "";
 check("U2 the apk upgrade line has --no-cache", up.includes("--no-cache"));
-check("U3 the apk upgrade line names zlib, libcrypto3 and libssl3",
-  up.includes(" zlib") && up.includes(" libcrypto3") && up.includes(" libssl3"));
+const words = up.split(" ").filter((w) => w !== "");
+const need = ["zlib", "libcrypto3", "libssl3", "busybox", "busybox-binsh", "ssl_client"];
+const missing = need.filter((n) => !words.includes(n));
+check("U3 the apk upgrade line names " + need.join(", ") + " (missing: " + (missing.join(", ") || "none") + ")",
+  missing.length === 0);
 
 // Every "apk upgrade" segment must name at least one package (a word not
 // starting with "-") before the next "&&" or ";".
