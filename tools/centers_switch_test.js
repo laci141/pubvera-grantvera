@@ -45,6 +45,32 @@ check("4  reduced-motion block sets the switch track transition to none", /\.swi
 check("4  the switch has a :focus-visible ring", /:focus-visible[^{]*\{[^}]*outline:\s*2px solid[^}]*outline-offset:\s*2px/.test(css.slice(css.indexOf(".switch-input"))));
 check("4  no new backdrop-filter in the switch rules", !/switch[^{]*\{[^}]*backdrop-filter/.test(css));
 
+// 5  geometry: the knob never covers the state text, and the text is larger.
+const rule = sel => {
+  const esc = sel.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return (css.match(new RegExp("(?:^|\\n)\\s*" + esc + "\\s*\\{([^}]*)\\}")) || ["", ""])[1];
+};
+const track = rule(".switch-track");
+const knob = rule(".switch-track::before");
+const onTrack = rule(".switch-input:checked + .switch-track");
+const onKnob = rule(".switch-input:checked + .switch-track::before");
+const state = rule(".switch-state");
+check("5  track width 104px", /(^|[;\s])width:\s*104px/.test(track));
+check("5  track height 40px", /(^|[;\s])height:\s*40px/.test(track));
+check("5  track border-radius 20px", /border-radius:\s*20px/.test(track));
+check("5  knob is a 32px circle", /width:\s*32px/.test(knob) && /height:\s*32px/.test(knob));
+check("5  checked knob translateX(64px)", /translateX\(64px\)/.test(onKnob));
+const fs_ = (state.match(/font-size:\s*(\d+)px/) || [0, 0])[1] | 0;
+check("5  state text font-size >= 14px (got " + fs_ + ")", fs_ >= 14);
+check("5  state text white-space nowrap", /white-space:\s*nowrap/.test(state));
+check("5  unchecked padding-left 44px (knob side), right 10px",
+  /padding-left:\s*44px/.test(track) && /padding-right:\s*10px/.test(track));
+check("5  checked padding-left 10px, padding-right 44px (knob side)",
+  /padding-left:\s*10px/.test(onTrack) && /padding-right:\s*44px/.test(onTrack));
+check("5  .switch-text font-size 1.05rem", /font-size:\s*1\.05rem/.test(rule(".switch-text")));
+check("5  label row min-height >= 48px",
+  ((rule(".switch-group .switch").match(/min-height:\s*(\d+)px/) || [0, 0])[1] | 0) >= 48);
+
 if (failed) {
   console.error("\n" + failed + " check(s) FAILED");
   process.exit(1);
