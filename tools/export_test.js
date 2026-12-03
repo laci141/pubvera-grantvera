@@ -228,6 +228,39 @@ async function searchOpen(q, rows, before, agency, response) {
     s1.json.rows_total === null && s1.csv.indexOf("matched in total") === -1);
   check("9  NSF provenance carries the filters", s1.csv.indexOf("· " + wantS1 + " · source: NSF Awards") !== -1);
 
+  // ── 10. NIH centers switch: off sends nothing, on sends include_centers ──
+  byId("nih-query").value = "malaria"; byId("nih-rows").value = "50"; byId("nih-min").value = "0"; byId("nih-year").value = "";
+  byId("nih-centers").checked = false;
+  apiResponse = { total: 1200, projects: nihRows(50), include_centers: false };
+  await run("runNIH()");
+  const b0 = sentBodies[sentBodies.length - 1];
+  check("10 switch off: no include_centers in the body (got " + JSON.stringify(b0) + ")", !("include_centers" in b0));
+  const c0 = exportsOf("nih");
+  check("10 switch off: filters unchanged (got " + JSON.stringify(c0.json.filters) + ")", c0.json.filters === wantN1);
+  const h0 = byId("nih-results").innerHTML;
+  check("10 include_centers false: badge Centers: excluded ✕ (class off) first in the insight box",
+    h0.indexOf('<div class="insight-box"><p><span class="centers-badge off">Centers: excluded ✕</span></p>') !== -1);
+  check("10 include_centers false: excluded note kept", h0.indexOf("Center, program and consortium awards are excluded;") !== -1);
+  check("10 include_centers false: no included badge", h0.indexOf("Centers: included") === -1);
+  byId("nih-centers").checked = true;
+  apiResponse = { total: 1500, projects: nihRows(50), include_centers: true };
+  await run("runNIH()");
+  const b1 = sentBodies[sentBodies.length - 1];
+  check("10 switch on: include_centers true (got " + JSON.stringify(b1) + ")", b1.include_centers === true);
+  const c1 = exportsOf("nih");
+  check("10 switch on: filters end with \" · centers and consortia included\" (got " + JSON.stringify(c1.json.filters) + ")",
+    c1.json.filters === wantN1 + " · centers and consortia included");
+  check("10 switch on: CSV provenance carries the suffix", c1.csv.indexOf(wantN1 + " · centers and consortia included · source: NIH RePORTER") !== -1);
+  const h1 = byId("nih-results").innerHTML;
+  check("10 include_centers true: badge Centers: included ✓ (class on) first in the insight box",
+    h1.indexOf('<div class="insight-box"><p><span class="centers-badge on">Centers: included ✓</span></p>') !== -1);
+  check("10 include_centers true: included note", h1.indexOf("Center, program and consortium awards are included. They fund running a research centre or a consortium and are one to two orders of magnitude larger, so the typical award below includes them too.") !== -1);
+  check("10 include_centers true: no excluded note or badge", h1.indexOf("are excluded;") === -1 && h1.indexOf("Centers: excluded") === -1);
+  run('onFilter("nih", "study 1")');
+  check("10 switch on: suffix stays last after client filters",
+    JSON.parse((run('downloadJSON("nih","x.json")'), lastBlob())).export.filters.endsWith('filter: "study 1" · centers and consortia included'));
+  byId("nih-centers").checked = false;
+
   if (failed) {
     console.error("\n" + failed + " check(s) FAILED");
     process.exit(1);

@@ -267,6 +267,8 @@
       if (String(st.filter || '').trim()) out.push('filter: "' + String(st.filter).trim() + '"');
       const sc = st.sort >= 0 && COLS[key][st.sort];
       if (sc) out.push('sorted by ' + sc.label + ', ' + (st.dir > 0 ? 'ascending' : 'descending'));
+      // Last, so the text with the switch off stays exactly as before.
+      if (key === 'nih' && lastParams[key] && lastParams[key].centers) out.push('centers and consortia included');
       return out;
     }
 
@@ -749,6 +751,11 @@
     function insightRow(key) {
       const m = lastMeta[key] || {};
       const bits = [];
+      if (m.includeCenters === true || m.includeCenters === false) {
+        bits.push(m.includeCenters
+          ? '<span class="centers-badge on">Centers: included ✓</span>'
+          : '<span class="centers-badge off">Centers: excluded ✕</span>');
+      }
       if (m.typical && m.typical.population > 0) {
         let s = 'Typical award: about $' + usd(m.typical.estimate);
         // The bracket is how far the bisection narrowed the median's LOCATION,
@@ -807,6 +814,8 @@
       }
       if (m.includeCenters === false) {
         bits.push('Center, program and consortium awards are excluded; those fund running a research centre rather than a single project and are one to two orders of magnitude larger.');
+      } else if (m.includeCenters === true) {
+        bits.push('Center, program and consortium awards are included. They fund running a research centre or a consortium and are one to two orders of magnitude larger, so the typical award below includes them too.');
       }
       if (!bits.length) return '';
       return '<div class="insight-box">' + bits.map(b => '<p>' + b + '</p>').join('') + '</div>';
@@ -1000,7 +1009,16 @@
     const INPUT_ACTIONS = {
       showValue: el => { document.getElementById(el.dataset.target).textContent = el.value; },
       showMoney: el => { document.getElementById(el.dataset.target).textContent = formatMoney(+el.value); },
-      onFilter:  el => onFilter(el.dataset.key, el.value)
+      onFilter:  el => onFilter(el.dataset.key, el.value),
+      // The colour comes from CSS :checked; only the texts are set here.
+      showCenters: el => {
+        const on = el.checked;
+        document.getElementById('nih-centers-state').textContent = on ? 'ON ✓' : 'OFF ✕';
+        document.getElementById('nih-centers-word').textContent = on ? 'INCLUDED' : 'EXCLUDED';
+        document.getElementById('nih-centers-hint').textContent = on
+          ? 'Also includes center, program and consortium awards (P30, U01, UM1, ...). They are far larger, so the typical award rises too. Applies when you press Search.'
+          : 'Research grants only (R01, R21, DP1, ...). Applies when you press Search.';
+      }
     };
     // Enter in a query field runs that module's search.
     const ENTER_ACTIONS = {
@@ -1185,9 +1203,12 @@
       const year = document.getElementById('nih-year').value;
       if (min > 0) body.min_amount = min;
       if (year) body.year = +year;
+      // Sent only when on: off means the API default, research grants only.
+      const centers = document.getElementById('nih-centers').checked === true;
+      if (centers) body.include_centers = true;
       try {
         const d = await callApi('/api/nih', body, out, document.getElementById('nih-btn'));
-        const params = { min, year, rows: sentRows(body.rows) };
+        const params = { min, year, rows: sentRows(body.rows), centers };
         bindModule('nih', d.projects || [], query, params, { total: d.total, typical: d.typical_award, includeCenters: d.include_centers, year: year ? +year : 0 });
         renderResult('nih', out, 'grantvera-nih-awards.json');
       } catch (err) { showError(out, err); }

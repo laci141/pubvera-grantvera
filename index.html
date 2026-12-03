@@ -153,6 +153,15 @@
                  data-input="showValue" data-target="nih-rows-val">
         </div>
       </div>
+      <div class="form-group switch-group">
+        <label for="nih-centers" class="switch">
+          <input type="checkbox" id="nih-centers" class="switch-input" role="switch"
+                 data-input="showCenters" aria-describedby="nih-centers-hint">
+          <span class="switch-track" aria-hidden="true"><span class="switch-state" id="nih-centers-state">OFF ✕</span></span>
+          <span class="switch-text">Centers &amp; consortia: <strong id="nih-centers-word">EXCLUDED</strong></span>
+        </label>
+        <p class="switch-hint" id="nih-centers-hint">Research grants only (R01, R21, DP1, ...). Applies when you press Search.</p>
+      </div>
       <button class="btn" id="nih-btn" data-action="runNIH">Search NIH Awards</button>
       <div class="results" id="nih-results"></div>
     </div>

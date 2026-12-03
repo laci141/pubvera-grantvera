@@ -208,6 +208,27 @@ test("moving a slider updates its label, including formatMoney", async ({ page }
   expectNoCSPViolations(log);
 });
 
+test("the centers switch label toggles the state text, the word and the hint", async ({ page }) => {
+  const log = await load(page);
+  await page.locator(".bento-card.nih").click();
+  await expect(page.locator("#nih-query")).toBeFocused();
+  const input = page.locator("#nih-centers");
+  await expect(input).not.toBeChecked();
+  await expect(page.locator("#nih-centers-state")).toHaveText("OFF ✕");
+  await expect(page.locator("#nih-centers-word")).toHaveText("EXCLUDED");
+  await page.locator('label[for="nih-centers"]').click();
+  await expect(input).toBeChecked();
+  await expect(page.locator("#nih-centers-state")).toHaveText("ON ✓");
+  await expect(page.locator("#nih-centers-word")).toHaveText("INCLUDED");
+  await expect(page.locator("#nih-centers-hint")).toHaveText(/^Also includes center, program and consortium awards \(P30, U01, UM1, \.\.\.\)\./);
+  await page.locator('label[for="nih-centers"]').click();
+  await expect(input).not.toBeChecked();
+  await expect(page.locator("#nih-centers-state")).toHaveText("OFF ✕");
+  await expect(page.locator("#nih-centers-word")).toHaveText("EXCLUDED");
+  await expect(page.locator("#nih-centers-hint")).toHaveText("Research grants only (R01, R21, DP1, ...). Applies when you press Search.");
+  expectNoCSPViolations(log);
+});
+
 test("the sign-in button in a 401 card calls pubveraSignIn", async ({ page }) => {
   const log = await load(page);
   // Stand in for the Supabase module: enabled, and record the call.
