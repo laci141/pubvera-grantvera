@@ -577,6 +577,9 @@ func nihArgs(req *nihRequest) ([]string, error) {
 	if req.Year > 0 {
 		args = append(args, "--year", fmt.Sprintf("%d", req.Year))
 	}
+	if req.IncludeCenters {
+		args = append(args, "--include-centers")
+	}
 	return append(args, "--json"), nil
 }
 
@@ -636,6 +639,9 @@ type nihRequest struct {
 	MinAmount int    `json:"min_amount,omitempty"`
 	Year      int    `json:"year,omitempty"`
 	Rows      int    `json:"rows,omitempty"`
+	// IncludeCenters adds center, program and consortium awards (P30, U01,
+	// UM1, ...), which the CLI leaves out by default (--include-centers).
+	IncludeCenters bool `json:"include_centers,omitempty"`
 }
 
 func handleNIH(w http.ResponseWriter, r *http.Request) {
