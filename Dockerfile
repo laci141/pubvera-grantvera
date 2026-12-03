@@ -48,7 +48,12 @@ FROM alpine:3.24
 # zlib 1.3.2-r1 has CVE-2026-4738 (fixed in 1.4-r0); libcrypto3/libssl3 3.5.9-r0
 # have OpenSSL CVE-2026-95692, -107496, -95691, -88823, -88822 (fixed in 3.5.9-r1).
 # Upgraded by name so the change stays reviewable; never a bare apk upgrade.
-RUN apk add --no-cache ca-certificates && apk upgrade --no-cache zlib libcrypto3 libssl3 && adduser -D -u 10001 app
+# The image scan (grype 0.122.1, --only-fixed --fail-on high) failed on
+# 2026-12-03; its log does not name the package. pubvera-bibliovera, on the
+# same alpine:3.24 base, failed on 2026-12-02 on busybox, busybox-binsh and
+# ssl_client (CVE-2026-140044, fixed in 1.37.0-r32), so the same three are
+# upgraded by name here. The healthcheck uses busybox wget, so busybox stays.
+RUN apk add --no-cache ca-certificates && apk upgrade --no-cache zlib libcrypto3 libssl3 busybox busybox-binsh ssl_client && adduser -D -u 10001 app
 WORKDIR /app
 COPY --from=web-builder /out/server ./server
 COPY --from=web-builder /out/index.html ./index.html
