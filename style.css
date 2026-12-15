@@ -306,6 +306,11 @@
       box-shadow: inset 0 0 1rem rgba(0, 212, 255, 0.1);
     }
     .form-group select option { background: #16201a; }
+    /* Live "N / 500" counter under each search box: grey below 450, amber from
+       450, red above 500. Doubled class so it wins over .form-group rules. */
+    .text-counter.text-counter { font-size: 0.78rem; color: #aaa; text-align: right; margin-top: 0.25rem; }
+    .text-counter.is-warn { color: #fbbf24; }
+    .text-counter.is-over { color: #ff8080; }
     .form-group input[type="range"] { width: 100%; accent-color: #00d4ff; cursor: pointer; }
     .limit-val { color: #00d4ff; font-weight: 600; }
     /* NIH centers switch: a native checkbox, visually hidden but focusable;

@@ -490,6 +490,13 @@ func decodeJSONRequest(w http.ResponseWriter, r *http.Request, dst any) bool {
 	return true
 }
 
+// maxTextRunes is the longest query the three search boxes accept, counted in
+// characters (runes) after trimming. app.js shows the same number in its
+// "N / 500" counters (TEXT_MAX) and index.html sets maxlength="500" on the
+// boxes. normalizeQueryRows is shared by the three /api handlers; the /mcp tools
+// do not call it and have their own argument checks.
+const maxTextRunes = 500
+
 // normalizeQueryRows normalises the two fields every endpoint shares and
 // returns the reason a request is invalid. The /api handlers send that reason
 // as a 400; the /mcp tools (mcp.go) return it as a tool error.
@@ -513,6 +520,9 @@ func normalizeQueryRows(query *string, rows *int) error {
 	}
 	if strings.HasPrefix(*query, "-") {
 		return errors.New("query must not start with '-'")
+	}
+	if utf8.RuneCountInString(*query) > maxTextRunes {
+		return fmt.Errorf("query is too long (max %d characters)", maxTextRunes)
 	}
 	if *rows > maxRows {
 		return fmt.Errorf("rows must be at most %d", maxRows)
