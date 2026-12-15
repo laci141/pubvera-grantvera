@@ -937,6 +937,24 @@
       registerView(key, () => ({ rows: exportShaped(key), filters: activeFilters(key) }));
     }
 
+    // --- text counters ------------------------------------------------------
+    // Live "N / 500" counter under each search box. The server refuses a query
+    // over TEXT_MAX characters (main.go maxTextRunes); [...v] counts characters
+    // like the server does, not UTF-16 units. A value set from code (the
+    // openModal prefill) fires no input event, so openModal calls
+    // updateTextCounters() itself.
+    const TEXT_MAX = 500, TEXT_WARN = 450;
+    function updateTextCounters() {
+      document.querySelectorAll('.text-counter').forEach((c) => {
+        const el = document.getElementById(c.dataset.for);
+        if (!el) return;
+        const n = [...el.value].length;
+        c.textContent = n + ' / ' + TEXT_MAX;
+        c.classList.toggle('is-warn', n >= TEXT_WARN);
+        c.classList.toggle('is-over', n > TEXT_MAX);
+      });
+    }
+
     // --- modal plumbing -----------------------------------------------------
     const MODALS = ['open', 'nih', 'nsf'];
     // The control that opened the dialog gets the focus back when it closes.
@@ -950,6 +968,7 @@
       document.getElementById('modal-' + name).classList.add('active');
       const input = document.getElementById(name + '-query');
       if (prefill !== undefined) input.value = prefill;
+      updateTextCounters();
       setTimeout(() => input.focus(), 50);
     }
     function closeModal(name) {
@@ -1007,6 +1026,7 @@
       pubveraSignIn:  () => pubveraSignIn()
     };
     const INPUT_ACTIONS = {
+      updateTextCounters: () => updateTextCounters(),
       showValue: el => { document.getElementById(el.dataset.target).textContent = el.value; },
       showMoney: el => { document.getElementById(el.dataset.target).textContent = formatMoney(+el.value); },
       onFilter:  el => onFilter(el.dataset.key, el.value),
@@ -1032,6 +1052,7 @@
       const name = el.getAttribute(attr);
       if (Object.prototype.hasOwnProperty.call(actions, name)) actions[name](el, e);
     }
+    updateTextCounters();
     document.addEventListener('click', e => delegate('data-action', CLICK_ACTIONS, e));
     document.addEventListener('input', e => delegate('data-input', INPUT_ACTIONS, e));
     document.addEventListener('keydown', e => {
