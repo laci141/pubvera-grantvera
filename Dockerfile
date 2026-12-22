@@ -42,7 +42,11 @@ COPY index.html app.js app-module.js style.css /out/
 # Pinned to a specific minor so two builds on different days share the same
 # base image. Still receives Alpine security patches within 3.24; moving to a
 # newer minor must be a deliberate change, not a silent one.
-FROM alpine:3.24
+# The stage has a name because CI rebuilds it on every run (no-cache-filters:
+# runtime in .github/workflows/deploy.yml). A cached apk layer keeps the package
+# versions of the build that wrote the cache: on 2026-12-22 it still held
+# busybox 1.37.0-r32 while the fixes were in 1.37.0-r33 to r35.
+FROM alpine:3.24 AS runtime
 # The unprivileged user the server runs as (see USER below). UID 10001 is the
 # same as pubvera-bibliovera, so host-side checks use one number everywhere.
 # zlib 1.3.2-r1 has CVE-2026-4738 (fixed in 1.4-r0); libcrypto3/libssl3 3.5.9-r0
