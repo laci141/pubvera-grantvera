@@ -1170,18 +1170,16 @@
           '<p>Please sign in to run this search.</p>' + btn + '</div>';
       }
       if (st === 403) {
-        // A valid token that is not allowed through: either the plan does not
-        // include this app, or the period's quota is used up. Upgrading is the way
-        // out of both, but prices belong on the pricing page, not here.
-        if (String(d.reason || '') === 'app_locked') {
-          return '<div class="errcard"><h4>Not included in your plan</h4>' +
-            '<p>Grantvera is not part of your current plan. Upgrading your plan unlocks it.</p></div>';
+        // A valid token that is not allowed through. pubvera-auth sends reason,
+        // message and resets_at. Pubvera is free, so no text offers an upgrade.
+        if (String(d.reason || '') === 'daily_limit') {
+          const resets = resetsAtText(d.resets_at);
+          let msg = "You have used today's free analyses. The limit is shared by all Pubvera apps.";
+          if (resets) msg += ' Your quota resets on ' + resets + '.';
+          return '<div class="errcard"><h4>Daily limit reached</h4><p>' + esc(msg) + '</p></div>';
         }
-        let msg = 'You have used up the searches included in your plan for this period.';
-        const resets = resetsAtText(d.resets_at);
-        if (resets) msg += ' Your quota resets on ' + resets + '.';
-        msg += ' Upgrading your plan raises the limit.';
-        return '<div class="errcard"><h4>Usage limit reached</h4><p>' + esc(msg) + '</p></div>';
+        const why = String(d.message || '').trim() || 'This request is not allowed for your account.';
+        return '<div class="errcard"><h4>Not available</h4><p>' + esc(why) + '</p></div>';
       }
       if (st === 503) {
         // The quota service could not be reached, or this server is at capacity
