@@ -75,7 +75,8 @@ const mcpInstructions = "Grantvera searches research funding. " +
 	"search_nih_awards and search_nsf_awards list grants that were already AWARDED by NIH or NSF, " +
 	"useful for seeing typical award sizes and who won them. " +
 	"An NSF search examines only about 150 awards that NSF returns for the keyword, so a short or empty list does not prove that no such award exists. " +
-	"Results are raw JSON from public datasets; the official agency record is authoritative."
+	"Results are raw JSON from public datasets; the official agency record is authoritative. " +
+	"This product uses the Grants.gov API but is not endorsed or certified by the U.S. Department of Health and Human Services."
 
 // Tool inputs. The json names match the /api request bodies; the jsonschema
 // tags become the field descriptions Claude reads. A field without omitempty
