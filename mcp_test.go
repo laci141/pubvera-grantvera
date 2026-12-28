@@ -447,9 +447,9 @@ func TestMCPHasItsOwnSmallerShareOfSlots(t *testing.T) {
 	if got := mcpSem.capacity(); got != mcpCLISlots {
 		t.Fatalf("mcpSem capacity %d, want %d", got, mcpCLISlots)
 	}
-	old := cliSlotWait
-	cliSlotWait = 50 * time.Millisecond
-	t.Cleanup(func() { cliSlotWait = old })
+	old := mcpSlotWait
+	mcpSlotWait = 50 * time.Millisecond
+	t.Cleanup(func() { mcpSlotWait = old })
 
 	for i := 0; i < mcpCLISlots; i++ {
 		if err := mcpSem.acquire(context.Background()); err != nil {
@@ -465,6 +465,34 @@ func TestMCPHasItsOwnSmallerShareOfSlots(t *testing.T) {
 	}
 	if n := cliSem.inUse(); n != 0 {
 		t.Errorf("a refused MCP call holds %d shared CLI slots, want 0", n)
+	}
+}
+
+// Claude often calls several tools at once. A call that finds every MCP slot
+// held waits mcpSlotWait, not the shorter cliSlotWait, so it succeeds when a
+// slot frees up in between.
+func TestMCPCallWaitsLongerThanAPageRequest(t *testing.T) {
+	if mcpSlotWait <= cliSlotWait {
+		t.Fatalf("mcpSlotWait %v is not longer than cliSlotWait %v", mcpSlotWait, cliSlotWait)
+	}
+	old := cliSlotWait
+	cliSlotWait = 20 * time.Millisecond
+	t.Cleanup(func() { cliSlotWait = old })
+	useMCPHelper(t, "echo-args")
+	cs := connectMCP(t)
+	for i := 0; i < mcpCLISlots; i++ {
+		if err := mcpSem.acquire(context.Background()); err != nil {
+			t.Fatalf("hold MCP slot %d: %v", i, err)
+		}
+	}
+	go func() {
+		time.Sleep(300 * time.Millisecond)
+		for i := 0; i < mcpCLISlots; i++ {
+			mcpSem.release()
+		}
+	}()
+	if text, isErr := callTool(t, cs, "search_nih_awards", map[string]any{"query": "cancer"}); isErr {
+		t.Errorf("a slot freed up after 300 ms, but the call failed: %q", text)
 	}
 }
 
@@ -1241,9 +1269,9 @@ func TestMCPNSFCacheHitTakesNoSlot(t *testing.T) {
 	args := map[string]any{"query": "quantum", "rows": 5}
 	callNSF(t, cs, args)
 
-	old := cliSlotWait
-	cliSlotWait = 50 * time.Millisecond
-	t.Cleanup(func() { cliSlotWait = old })
+	old := mcpSlotWait
+	mcpSlotWait = 50 * time.Millisecond
+	t.Cleanup(func() { mcpSlotWait = old })
 	for i := 0; i < mcpCLISlots; i++ {
 		if err := mcpSem.acquire(context.Background()); err != nil {
 			t.Fatalf("hold MCP slot %d: %v", i, err)

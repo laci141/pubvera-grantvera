@@ -97,6 +97,11 @@ func newCLISemaphore(n int) *cliSemaphore {
 // errCLIBusy; a cancelled context returns its own error, so a client that went
 // away is not reported as an overload.
 func (s *cliSemaphore) acquire(ctx context.Context) error {
+	return s.acquireWithin(ctx, cliSlotWait)
+}
+
+// acquireWithin is acquire with its own waiting time (see mcpSlotWait).
+func (s *cliSemaphore) acquireWithin(ctx context.Context, wait time.Duration) error {
 	if s == nil || s.ch == nil {
 		return nil
 	}
@@ -108,7 +113,7 @@ func (s *cliSemaphore) acquire(ctx context.Context) error {
 	default:
 	}
 
-	t := time.NewTimer(cliSlotWait)
+	t := time.NewTimer(wait)
 	defer t.Stop()
 
 	select {
