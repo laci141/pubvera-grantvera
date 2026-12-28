@@ -62,6 +62,12 @@ const mcpCLISlots = 2
 
 var mcpSem = newCLISemaphore(mcpCLISlots)
 
+// mcpSlotWait is how long an MCP call waits for one of the MCP slots. It is
+// longer than cliSlotWait because Claude often calls several tools at once:
+// with 3 s, one of three parallel calls failed as busy (live, 2026-12-28). The
+// 10 s is a judgement. A var so tests can shorten it.
+var mcpSlotWait = 10 * time.Second
+
 // mcpInstructions is sent to the client at initialize and tells the model
 // how the three tools differ.
 const mcpInstructions = "Grantvera searches research funding. " +
@@ -651,7 +657,7 @@ func mcpRunCLI(ctx context.Context, args []string, post func([]byte) ([]byte, er
 // many MCP calls arrive at once, the web page keeps at least
 // defaultCLISlots - mcpCLISlots slots for itself.
 func mcpExec(ctx context.Context, args []string) ([]byte, error) {
-	if err := mcpSem.acquire(ctx); err != nil {
+	if err := mcpSem.acquireWithin(ctx, mcpSlotWait); err != nil {
 		log.Printf("mcp: busy err=%v", err)
 		return nil, err
 	}

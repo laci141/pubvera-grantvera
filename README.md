@@ -123,7 +123,7 @@ Limits on top of the `/api` ones:
 
 - MCP calls take one of **2** MCP slots (`mcpCLISlots`) before one of the shared
   CLI slots, so the web page always keeps at least two slots for itself. A call
-  that finds both MCP slots busy for 3 s fails as busy.
+  that finds both MCP slots busy for 10 s (`mcpSlotWait`) fails as busy.
 - One tool result is at most **140,000 bytes** (`mcpMaxResultBytes`); claude.ai
   accepts about 150,000 characters. A larger result fails with a message telling
   Claude to ask for fewer rows; the largest measured CLI output is 42,551 bytes.

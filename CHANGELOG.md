@@ -8,6 +8,7 @@ All notable changes to Grantvera are listed here. The format follows
 ### Changed
 
 - The MCP tool descriptions only state what each tool returns and what its limits are. They no longer tell Claude how to present the results.
+- An MCP call waits up to 10 seconds for a free slot instead of 3, so several searches started at once are less likely to fail as busy.
 
 ### Fixed
 
