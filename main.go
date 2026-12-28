@@ -566,12 +566,16 @@ func searchArgs(req *searchRequest) ([]string, error) {
 	if req.Agency != "" && !allowedAgencies[req.Agency] {
 		return nil, fmt.Errorf("agency must be one of %s", strings.Join(agencyCodes, ", "))
 	}
-	args := []string{"search", req.Query, "--rows", fmt.Sprintf("%d", req.Rows)}
+	rows := req.Rows
+	if req.ClosingBefore != "" {
+		rows = openPoolRows // trimOpenGrants cuts the result back to req.Rows
+	}
+	args := []string{"search", req.Query, "--rows", fmt.Sprintf("%d", rows)}
 	if req.ClosingBefore != "" {
 		args = append(args, "--closing-before", req.ClosingBefore)
 	}
 	if req.Agency != "" {
-		args = append(args, "--agency", req.Agency)
+		args = append(args, "--agency", agencyFilter(req.Agency))
 	}
 	return append(args, "--json"), nil
 }
@@ -636,6 +640,11 @@ func handleSearch(w http.ResponseWriter, r *http.Request) {
 
 	out, err := runCLI(r.Context(), args...)
 	if err != nil {
+		log.Print(err)
+		writeCLIError(w, err)
+		return
+	}
+	if out, err = trimOpenGrants(out, &req); err != nil {
 		log.Print(err)
 		writeCLIError(w, err)
 		return

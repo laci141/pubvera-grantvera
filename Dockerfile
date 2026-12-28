@@ -29,7 +29,7 @@ WORKDIR /build
 # module against go.sum, so a tampered module fails the build.
 COPY go.mod go.sum ./
 RUN go mod download
-COPY main.go mcp.go semaphore.go version.go index.html app.js app-module.js style.css ./
+COPY main.go mcp.go opengrants.go semaphore.go version.go index.html app.js app-module.js style.css ./
 # The CalVer version from the release workflow; "dev" for any other build.
 # -X names the variable main.appVersion: for package main the linker uses
 # "main", not the module path.

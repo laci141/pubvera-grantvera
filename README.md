@@ -62,6 +62,12 @@ serving it from a protected path would make the requirement circular.
 - `closing_before` (search) must be a real date in the form `YYYY-MM-DD`, and
   `agency` must be one of the codes in the page's agency select: `NSF`, `HHS`,
   `DOD`, `DOE`, `DOC`, `NASA`, `EPA`, `USDA`, `ED`. Anything else is a `400`.
+- Grants.gov matches agency codes exactly, so a department is searched with all
+  its sub-agency codes (`HHS|HHS-NIH11|...`). The server reads that list from
+  Grants.gov at most once a day and falls back to a built-in one (`opengrants.go`).
+- With `closing_before` the CLI is asked for 1,000 rows, more than all open
+  opportunities, because it applies the date to the rows it fetched. The result is
+  cut to `rows`, and `closing_matches` says how many passed the date.
 - Unknown JSON fields are rejected, so a typo like `row` instead of `rows` is
   reported rather than silently defaulted.
 - Trailing data after the JSON object is rejected.

@@ -12,6 +12,8 @@ All notable changes to Grantvera are listed here. The format follows
 
 ### Fixed
 
+- The agency filter for open grants finds the opportunities of a department's sub-agencies. HHS, DOD, DOE and USDA returned nothing before.
+- A closing date filter checks every open opportunity that matches the keyword, not only the newest rows.
 - README: a logged CLI error can repeat the NSF request URL with the keyword.
 
 ## 2026-12-22
