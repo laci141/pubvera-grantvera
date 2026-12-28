@@ -3,6 +3,16 @@
 All notable changes to Grantvera are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## 2026-12-28
+
+### Changed
+
+- The MCP tool descriptions only state what each tool returns and what its limits are. They no longer tell Claude how to present the results.
+
+### Fixed
+
+- README: a logged CLI error can repeat the NSF request URL with the keyword.
+
 ## 2026-12-22
 
 ### Changed

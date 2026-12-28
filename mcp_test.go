@@ -973,27 +973,42 @@ func TestNSFPartsStayUnderTheResultCap(t *testing.T) {
 	}
 }
 
-// E. The tool description tells the model to fetch every part by itself and
-// to show the parts separately.
-func TestMCPNSFToolDescriptionTellsTheModelToFetchEveryPart(t *testing.T) {
-	const instruction = "If status is more, call this tool again yourself with part=next_part, without asking the user, until status is done or limit (at most 3 parts). Show each part separately as its own table and do not merge parts. Print that part's summary line unchanged directly above its table as the separator."
+// E. The tool description says what the paging fields mean, as facts.
+func TestMCPNSFToolDescriptionExplainsTheParts(t *testing.T) {
+	d := listedTool(t, "search_nsf_awards").Description
+	for _, want := range []string{
+		"Status more means that another part exists; part=next_part returns it. A search has at most 3 parts.",
+		"Status limit means that matches may be missing.",
+		"min_amount and max_amount are inclusive", "150", "does not prove",
+	} {
+		if !strings.Contains(d, want) {
+			t.Errorf("search_nsf_awards description %q does not contain %q", d, want)
+		}
+	}
+}
+
+// Anthropic's connector directory rejects descriptions that tell Claude how to
+// behave. Every text the server sends about itself must only state facts.
+func TestMCPTextsDoNotInstructTheModel(t *testing.T) {
 	cs := connectMCP(t)
 	res, err := cs.ListTools(context.Background(), nil)
 	if err != nil {
 		t.Fatalf("tools/list: %v", err)
 	}
+	if len(res.Tools) != 3 {
+		t.Fatalf("%d tools listed, want 3", len(res.Tools))
+	}
+	texts := map[string]string{"instructions": mcpInstructions}
 	for _, tool := range res.Tools {
-		if tool.Name != "search_nsf_awards" {
-			continue
-		}
-		for _, want := range []string{instruction, "min_amount and max_amount are inclusive", "150", "does not prove"} {
-			if !strings.Contains(tool.Description, want) {
-				t.Errorf("search_nsf_awards description %q does not contain %q", tool.Description, want)
+		texts[tool.Name] = tool.Description
+	}
+	for name, text := range texts {
+		for _, bad := range []string{"the user", "yourself", "do not ", "don't", "you must", "always ", "never ", "call this tool", "print ", "verify ", "check that"} {
+			if strings.Contains(strings.ToLower(text), bad) {
+				t.Errorf("%s contains %q: %q", name, bad, text)
 			}
 		}
-		return
 	}
-	t.Fatal("search_nsf_awards is not listed")
 }
 
 // ---- One snapshot per search (the NSF snapshot cache) ----
@@ -1339,7 +1354,7 @@ func TestNSFIncompleteSuffixOrder(t *testing.T) {
 }
 
 func TestMCPNSFToolDescriptionSaysDoneIsNotExhaustive(t *testing.T) {
-	const sentence = "A done status means done within the examined awards, not that NSF has no more matching awards; do not tell the user that the search is complete or exhaustive."
+	const sentence = "Status done means done within the examined awards, not that NSF has no more matching awards."
 	cs := connectMCP(t)
 	res, err := cs.ListTools(context.Background(), nil)
 	if err != nil {
