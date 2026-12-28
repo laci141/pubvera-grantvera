@@ -83,7 +83,7 @@ const mcpInstructions = "Grantvera searches research funding. " +
 
 type mcpSearchInput struct {
 	Query         string `json:"query" jsonschema:"keywords to search for, for example cancer immunotherapy"`
-	ClosingBefore string `json:"closing_before,omitempty" jsonschema:"only opportunities that close before this date, format YYYY-MM-DD"`
+	ClosingBefore string `json:"closing_before,omitempty" jsonschema:"only opportunities that close on or before this date, format YYYY-MM-DD"`
 	Agency        string `json:"agency,omitempty" jsonschema:"agency code: NSF, HHS (includes NIH), DOD, DOE, DOC, NASA, EPA, USDA or ED; empty means any agency"`
 	Rows          int    `json:"rows,omitempty" jsonschema:"number of results, 1 to 100, default 15"`
 }
@@ -151,10 +151,11 @@ const mcpNIHDescription = "Search grants already AWARDED by NIH (NIH RePORTER) b
 // (2026-12-03); shown and totalHits are the CLI's JSON fields
 // (cli-src/internal/cli/search.go).
 const mcpOpenGrantsDescription = "Search OPEN funding opportunities on Grants.gov by keyword. " +
-	"Optional filters: closing_before (YYYY-MM-DD), agency. " +
+	"Optional filters: closing_before (YYYY-MM-DD), agency (a department with its sub-agencies). " +
 	"Results are sorted newest first, not by relevance. " +
 	"The keyword match is loose, so some titles can be off topic. " +
-	"shown is the number of opportunities in this result; totalHits is the number Grants.gov matched."
+	"shown is the number of opportunities in this result; totalHits is the number Grants.gov matched before the closing_before filter. " +
+	"With closing_before, closing_matches is the number that close on or before that date; opportunities without a closing date are left out."
 
 // readOnlyTool marks a tool as reading only. OpenWorldHint stays true: the
 // tools reach external services (Grants.gov, NIH RePORTER, NSF Awards).
@@ -208,16 +209,17 @@ func newMCPHandler() http.Handler {
 }
 
 func mcpSearch(ctx context.Context, _ *mcp.CallToolRequest, in mcpSearchInput) (*mcp.CallToolResult, any, error) {
-	args, err := searchArgs(&searchRequest{
+	req := &searchRequest{
 		Query:         in.Query,
 		ClosingBefore: in.ClosingBefore,
 		Agency:        in.Agency,
 		Rows:          in.Rows,
-	})
+	}
+	args, err := searchArgs(req)
 	if err != nil {
 		return nil, nil, err
 	}
-	return mcpRunCLI(ctx, args, nil)
+	return mcpRunCLI(ctx, args, func(out []byte) ([]byte, error) { return trimOpenGrants(out, req) })
 }
 
 func mcpNIH(ctx context.Context, _ *mcp.CallToolRequest, in mcpNIHInput) (*mcp.CallToolResult, any, error) {
