@@ -5,6 +5,10 @@ All notable changes to Grantvera are listed here. The format follows
 
 ## 2026-12-28
 
+### Added
+
+- The notice that the Grants.gov API terms ask for, on the page and in the MCP server instructions.
+
 ### Changed
 
 - The MCP tool descriptions only state what each tool returns and what its limits are. They no longer tell Claude how to present the results.
