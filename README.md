@@ -146,7 +146,9 @@ NSF `min_amount` (measured on the live server, 2026-12-01):
   `--rows 100` returned 100 awards.
 
 Logged like any CLI run (`cli: ok ...`), plus `mcp: busy`, `mcp: <error>` and
-`mcp: fail ... err=result_limit` lines. Query text is never logged.
+`mcp: fail ... err=result_limit` lines. These lines carry no query text,
+except that a logged CLI error (`stderr=`) can repeat the NSF request URL, keyword
+included, when NSF cannot be reached.
 
 ### Connect Claude
 

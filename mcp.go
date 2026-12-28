@@ -69,7 +69,7 @@ const mcpInstructions = "Grantvera searches research funding. " +
 	"search_nih_awards and search_nsf_awards list grants that were already AWARDED by NIH or NSF, " +
 	"useful for seeing typical award sizes and who won them. " +
 	"An NSF search examines only about 150 awards that NSF returns for the keyword, so a short or empty list does not prove that no such award exists. " +
-	"Results are raw JSON from public datasets; verify against the official agency record before relying on them."
+	"Results are raw JSON from public datasets; the official agency record is authoritative."
 
 // Tool inputs. The json names match the /api request bodies; the jsonschema
 // tags become the field descriptions Claude reads. A field without omitempty
@@ -112,20 +112,18 @@ const mcpNSFMaxParts = 3
 // /api endpoints and the rows per part keep maxRows.
 const nsfPoolRows = 150
 
-// mcpNSFDescription is what Claude reads about search_nsf_awards. The three
-// sentences from "If status is more" are the auto-fetch instruction, and the
-// last sentence says what done means; tests check both word for word.
+// mcpNSFDescription is what Claude reads about search_nsf_awards. It says what
+// the tool returns and what the paging fields mean, and never tells Claude how
+// to behave: Anthropic's connector directory rejects descriptions that do.
 const mcpNSFDescription = "Search grants already AWARDED by NSF by keyword. " +
 	"Optional filters: min_amount and max_amount are inclusive, in US dollars. " +
 	"Each search examines only about 150 awards that NSF returns for the keyword, and the amount filters see only " +
 	"those that match among them, so a short or empty list does not prove that no such award exists. " +
 	"With an amount filter, awards whose amount is 0 or missing are excluded and counted in amount_unknown_excluded. " +
 	"Results come in parts of rows awards; the first field, summary, says which part this is and what comes next. " +
-	"If status is more, call this tool again yourself with part=next_part, without asking the user, until status is done or limit (at most 3 parts). " +
-	"Show each part separately as its own table and do not merge parts. " +
-	"Print that part's summary line unchanged directly above its table as the separator. " +
-	"A done status means done within the examined awards, not that NSF has no more matching awards; " +
-	"do not tell the user that the search is complete or exhaustive."
+	"Status more means that another part exists; part=next_part returns it. A search has at most 3 parts. " +
+	"Status limit means that matches may be missing. " +
+	"Status done means done within the examined awards, not that NSF has no more matching awards."
 
 // mcpNIHDescription is what Claude reads about search_nih_awards. The search
 // fields are the CLI's (cli-src/internal/sources/nih.go, nihSearchFields); the
@@ -149,7 +147,7 @@ const mcpNIHDescription = "Search grants already AWARDED by NIH (NIH RePORTER) b
 const mcpOpenGrantsDescription = "Search OPEN funding opportunities on Grants.gov by keyword. " +
 	"Optional filters: closing_before (YYYY-MM-DD), agency. " +
 	"Results are sorted newest first, not by relevance. " +
-	"The keyword match is loose, so check that each title fits. " +
+	"The keyword match is loose, so some titles can be off topic. " +
 	"shown is the number of opportunities in this result; totalHits is the number Grants.gov matched."
 
 // readOnlyTool marks a tool as reading only. OpenWorldHint stays true: the
@@ -402,7 +400,7 @@ type nsfPageInfo struct {
 	Incomplete                            bool // the CLI's incomplete: NSF paging failed
 }
 
-// summary is the one line Claude prints above the part's table. Chat markdown
+// summary is one line that can head the part's table. Chat markdown
 // has no text colour, so the status is a coloured emoji. "done" says within
 // how many examined awards: a separate chat read a bare "done" as a complete
 // search, and it is not one (the CLI examines about 150 of NSF's matches).
